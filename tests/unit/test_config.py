@@ -4,6 +4,7 @@ All tests use fake environment variable mappings and temporary files. They
 never read real local settings and require no Telegram credentials.
 """
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -146,6 +147,35 @@ def test_safe_repr_hides_llm_key(tmp_path):
     text = config.safe_repr()
     assert "SUPERSECRETLLMKEY" not in text
     assert "llm_model='deepseek-flash'" in text
+
+
+def test_deepseek_api_key_loaded_and_not_exposed(tmp_path, caplog):
+    secret = "synthetic-deepseek-key"
+    config = load_config(
+        make_env(LLM_ENABLED="true", DEEPSEEK_API_KEY=secret),
+        chats_file=tmp_path / "chats.txt",
+    )
+
+    assert config.llm_enabled is True
+    assert config.llm_provider == "deepseek"
+    assert config.llm_api_key == secret
+    assert secret not in config.safe_repr()
+    assert secret not in repr(config)
+
+    logger = logging.getLogger("unit.config")
+    with caplog.at_level(logging.INFO):
+        logger.info("config=%s", config.safe_repr())
+    assert secret not in caplog.text
+
+
+def test_process_environment_wins_over_temp_env_file(tmp_path, monkeypatch):
+    env_file = tmp_path / "synthetic.env"
+    env_file.write_text("DEEPSEEK_API_KEY=file-key\n", encoding="utf-8")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "process-key")
+
+    env = resolve_environment(env_file=str(env_file))
+
+    assert env["DEEPSEEK_API_KEY"] == "process-key"
 
 
 def test_llm_worker_defaults(tmp_path):

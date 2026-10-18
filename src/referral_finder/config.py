@@ -11,7 +11,7 @@ connected. Real credentials are only needed from stage 2 onward.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Tuple
 
@@ -155,7 +155,8 @@ class Config:
     llm_provider: str = DEFAULT_LLM_PROVIDER
     llm_model: str = DEFAULT_LLM_MODEL
     llm_base_url: str = DEFAULT_LLM_BASE_URL
-    llm_api_key: Optional[str] = None
+    # Keep the secret out of the automatic dataclass repr.
+    llm_api_key: Optional[str] = field(default=None, repr=False)
     llm_timeout: float = DEFAULT_LLM_TIMEOUT
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES
     llm_max_input_chars: int = DEFAULT_LLM_MAX_INPUT_CHARS
@@ -338,7 +339,11 @@ def load_config(
         llm_provider=(_get(env, "LLM_PROVIDER") or DEFAULT_LLM_PROVIDER),
         llm_model=(_get(env, "LLM_MODEL") or DEFAULT_LLM_MODEL),
         llm_base_url=(_get(env, "LLM_BASE_URL") or DEFAULT_LLM_BASE_URL),
-        llm_api_key=_get(env, "LLM_API_KEY"),
+        # The application provider reads DEEPSEEK_API_KEY. Keep LLM_API_KEY as
+        # a backward-compatible fallback for the stored Config field.
+        llm_api_key=(
+            _get(env, "DEEPSEEK_API_KEY") or _get(env, "LLM_API_KEY")
+        ),
         llm_timeout=llm_timeout,
         llm_max_retries=llm_max_retries,
         llm_max_input_chars=llm_max_input_chars,
