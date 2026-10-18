@@ -200,3 +200,56 @@ def test_relevance_metrics_report_zero_coverage(tmp_path, capsys):
     assert score.main([str(path)]) == 0
     captured = capsys.readouterr()
     assert "relevance_scored=0/2" in captured.out
+
+
+def test_confusion_matrix_is_readable_with_all_categories(tmp_path):
+    rows = [
+        _row(f"multi-{index}", "referral_request", "job_interest")
+        for index in range(10)
+    ]
+    rows.extend(
+        [
+            _row("zero", "irrelevant", "irrelevant"),
+            _row("other", "uncertain", "referral_request"),
+        ]
+    )
+    path = _write_csv(tmp_path / "labels.csv", rows)
+
+    result = score.evaluate(score.load_rows(path))
+    report_lines = score.format_report(result).splitlines()
+    header_index = next(
+        index
+        for index, line in enumerate(report_lines)
+        if line.startswith("gold \\ predicted")
+    )
+    header_cells = report_lines[header_index].split(" | ")
+    assert header_cells[0].strip() == "gold \\ predicted"
+    assert [cell.strip() for cell in header_cells[1:]] == list(
+        score.CATEGORIES
+    )
+
+    matrix_lines = [
+        line
+        for line in report_lines[header_index + 1 :]
+        if " | " in line
+    ][: len(score.CATEGORIES)]
+    assert len(matrix_lines) == len(score.CATEGORIES)
+
+    parsed = {}
+    for line in matrix_lines:
+        cells = line.split(" | ")
+        assert len(cells) == len(score.CATEGORIES) + 1
+        gold = cells[0].strip()
+        assert gold in score.CATEGORIES
+        parsed[gold] = [int(cell.strip()) for cell in cells[1:]]
+
+    assert list(parsed) == list(score.CATEGORIES)
+    for gold in score.CATEGORIES:
+        assert parsed[gold] == [
+            result.confusion[(gold, predicted)]
+            for predicted in score.CATEGORIES
+        ]
+
+    job_interest_index = score.CATEGORIES.index("job_interest")
+    assert parsed["referral_request"][job_interest_index] == 10
+    assert 0 in parsed["referral_request"]

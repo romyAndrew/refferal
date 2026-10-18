@@ -329,19 +329,39 @@ def format_report(result: Evaluation) -> str:
         ]
     )
 
-    matrix_width = max(len(category) for category in CATEGORIES) + 1
-    matrix_header = "gold \\ predicted"
-    row_label_width = max(len(matrix_header), matrix_width) + 1
+    matrix_label = "gold \\ predicted"
+    row_label_width = max(
+        len(matrix_label), max(len(category) for category in CATEGORIES)
+    )
+    column_widths = [
+        max(
+            len(predicted),
+            max(
+                len(str(result.confusion[(gold, predicted)]))
+                for gold in CATEGORIES
+            ),
+        )
+        for predicted in CATEGORIES
+    ]
     lines.append(
-        f"{matrix_header:<{row_label_width}}"
-        + "".join(f"{category:>{matrix_width}}" for category in CATEGORIES)
+        f"{matrix_label:<{row_label_width}} | "
+        + " | ".join(
+            f"{category:<{width}}"
+            for category, width in zip(CATEGORIES, column_widths)
+        )
+    )
+    lines.append(
+        "-+-".join(
+            ["-" * row_label_width]
+            + ["-" * width for width in column_widths]
+        )
     )
     for gold in CATEGORIES:
-        cells = "".join(
-            f"{result.confusion[(gold, predicted)]:>{matrix_width}d}"
-            for predicted in CATEGORIES
+        cells = " | ".join(
+            f"{result.confusion[(gold, predicted)]:>{width}d}"
+            for predicted, width in zip(CATEGORIES, column_widths)
         )
-        lines.append(f"{gold:<{row_label_width}}{cells}")
+        lines.append(f"{gold:<{row_label_width}} | {cells}")
 
     lines.append("")
     if result.relevance is None:
