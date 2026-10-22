@@ -26,7 +26,7 @@ from .classifier import normalize
 
 # Bump whenever the rules change; evaluations and stored selections must be
 # attributable to an explicit prefilter version.
-PREFILTER_VERSION = "prefilter-2026.11"
+PREFILTER_VERSION = "prefilter-2026.11.1"
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,60 @@ _REFERRAL = (
 _COURIER = r"(?:курьер\w*|курер\w*|courier\w*|kuryer\w*|kurier\w*)"
 _DELIVERY = r"(?:доставк\w*|развоз\w*|deliver\w*|dostavk\w*)"
 _JOB_KIND = r"(?:пеш(?:ий|ем|ком|еход\w*)|вело\w*|самокат\w*|водител\w*)"
+
+# Delivery-company names recognized by their stems, independent of inflection.
+# Bare mentions are deliberately not enough: the stem must co-occur with a work
+# cue (see ``_COMPANY_WORK``). The ambiguous shorthand "в Еде" is handled
+# separately below.
+_COMPANY_ROOT = (
+    r"(?<!\w)(?:"
+    r"пятероч\w*|купер\w*|лавк\w*|самокат\w*|"
+    r"яндекс\w*[\s.]?ед\w*|yandex[\s.]?e(?:da|ats)\w*"
+    r")"
+)
+_WORK_CUE = r"(?:работ\w*|подработ\w*|труд(?:ится|ятся|ился|илась|иться))"
+
+# "в Еде" is a common shorthand for Yandex Eda, but it also appears in ordinary
+# current-job reports ("работаю в Еде"). Fire only when a work/transition cue
+# sits around it; this keeps job-search and park/work questions while avoiding a
+# bare first-person status mention. No negative exclusion is used, so a message
+# that also expresses an intent to switch jobs is still routed onward.
+_EDA_SHORTHAND = r"(?<!\w)в\s+ед(?:е|у)\b"
+_EDA_TRANSITION = (
+    r"(?:перейти|перехожу|переходить|перейду|уйти|ухожу|уходить|"
+    r"устро\w*|устраива\w*)"
+)
+_EDA_CONTEXT = (
+    r"(?:"
+    + _EDA_SHORTHAND
+    + r"[^.!?]{0,40}?(?:"
+    + _WORK_CUE
+    + r"|"
+    + _EDA_TRANSITION
+    + r")"
+    + r"|"
+    + _EDA_TRANSITION
+    + r"[^.!?]{0,40}?"
+    + _EDA_SHORTHAND
+    + r")"
+)
+
+# Company + work cue in either order. This catches word orders the more
+# person-oriented ``_COMPANY_PERSON`` rule misses, while still requiring an
+# explicit work word so a bare brand mention does not open the gate.
+_COMPANY_WORK = (
+    r"(?:"
+    + _COMPANY_ROOT
+    + r"[^.!?]{0,40}?"
+    + _WORK_CUE
+    + r"|"
+    + _WORK_CUE
+    + r"[^.!?]{0,40}?"
+    + _COMPANY_ROOT
+    + r"|"
+    + _EDA_CONTEXT
+    + r")"
+)
 
 # Person/employee/acquaintance search tied to a company or service. This is a
 # *weak* lead signal: the author looks for someone who works (or might know
@@ -120,6 +174,7 @@ RULES: Tuple[PrefilterRule, ...] = (
     _rule("prefilter.delivery", _DELIVERY),
     _rule("prefilter.job_kind", _JOB_KIND),
     _rule("prefilter.company_person", _COMPANY_PERSON),
+    _rule("prefilter.company_work", _COMPANY_WORK),
     _rule("prefilter.generic_job", _GENERIC_JOB),
 )
 

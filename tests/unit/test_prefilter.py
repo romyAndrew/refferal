@@ -122,6 +122,70 @@ def test_company_person_search_matches():
         assert "prefilter.company_person" in result.rule_ids, text
 
 
+def test_company_work_word_orders_match():
+    for text in (
+        "Кто-то в Пятерочке работает? Как там? Тяжёлых заказов много?",
+        "Кто в Купере работал?",
+        "В Еде кто-нибудь работает?",
+        "В Пятерочке норм работать?",
+    ):
+        result = prefilter(text)
+        assert result.matched is True, text
+        assert "prefilter.company_work" in result.rule_ids, text
+
+
+def test_company_stem_inflections_match():
+    for text in (
+        "Работал в Пятерочке",
+        "В Пятерочке работа",
+        "Работаю в Купере",
+        "В Купере трудится знакомый",
+        "В Лавке работают",
+        "Работа в Лавке",
+        "В Самокате работал",
+        "Работаю в Самокате",
+        "В Яндекс.Еде работал",
+        "В Яндексе Еде работают?",
+        "Яндекс Еда: кто работает?",
+    ):
+        result = prefilter(text)
+        assert result.matched is True, text
+        assert "prefilter.company_work" in result.rule_ids, text
+
+
+def test_eda_shorthand_job_search_context_matches():
+    for text in (
+        "есть парк в Еде, чтобы можно было работать?",
+        "как устроиться в Еду",
+        "перейти работать в Еду",
+        "В Еде кто-нибудь работает?",
+        "В Еде норм работать?",
+    ):
+        result = prefilter(text)
+        assert result.matched is True, text
+        assert "prefilter.company_work" in result.rule_ids, text
+
+
+def test_eda_current_job_report_alone_is_not_matched():
+    text = (
+        "Казань, вчера и позавчера работал, все заказы были минимум 150 руб, "
+        "даже если кэфов нет, а сегодня все по 70 руб, только под вечер когда "
+        "спрос был, стали по 100 руб, что за ерунда? Я сегодня 3-ий день "
+        "работаю в еде"
+    )
+    assert prefilter(text).matched is False
+
+
+def test_eda_current_job_with_switch_intent_still_matches():
+    for text in (
+        "Я сегодня 3-ий день работаю в Еде, но хочу перейти работать в Яндекс Лавку",
+        "работаю в Еде, хочу перейти на другую работу",
+    ):
+        result = prefilter(text)
+        assert result.matched is True, text
+        assert "prefilter.company_work" in result.rule_ids, text
+
+
 def test_company_mention_or_support_contact_is_not_person_search():
     for text in (
         "Яндекс доставил заказ",
@@ -131,6 +195,23 @@ def test_company_mention_or_support_contact_is_not_person_search():
         result = prefilter(text)
         assert "prefilter.company_person" not in result.rule_ids, text
         assert result.matched is False, text
+
+
+def test_bare_company_mentions_are_not_matched():
+    # A company name alone (or with unrelated words) must not open the gate.
+    for text in (
+        "Пятерочка рядом с домом",
+        "Купил продукты в Пятерочке",
+        "Люблю Купер",
+        "В Лавке свежие продукты",
+        "В Еде много калорий",
+        "Яндекс Еда доставила заказ",
+        "В Пятерочке хорошие условия",
+        "Кто-то в Пятерочке?",
+    ):
+        result = prefilter(text)
+        assert result.matched is False, text
+        assert result.rule_ids == (), text
 
 
 # --- negative / precision guardrails --------------------------------------

@@ -77,6 +77,11 @@ class RelevanceScore:
     false_negatives: int
     scored_rows: int
 
+    @property
+    def support(self) -> int:
+        """Number of positive gold labels among the scored rows."""
+        return self.true_positives + self.false_negatives
+
 
 @dataclass(frozen=True)
 class Evaluation:
@@ -388,7 +393,7 @@ def format_report(result: Evaluation) -> str:
         lines.append(
             f"{'relevant':<{label_width}} {relevance.precision:>10.4f} "
             f"{relevance.recall:>8.4f} {relevance.f1:>8.4f} "
-            f"{relevance.scored_rows:>8d}"
+            f"{relevance.support:>8d}"
         )
 
     return "\n".join(lines)

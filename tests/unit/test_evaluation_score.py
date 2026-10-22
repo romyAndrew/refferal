@@ -174,6 +174,7 @@ def test_relevance_metrics_report_partial_coverage(tmp_path, capsys):
     result = score.evaluate(score.load_rows(path))
     assert result.relevance is not None
     assert result.relevance.scored_rows == 3
+    assert result.relevance.support == 2
     assert result.relevance.precision == pytest.approx(0.5)
     assert result.relevance.recall == pytest.approx(0.5)
     assert result.relevance.f1 == pytest.approx(0.5)
@@ -182,6 +183,42 @@ def test_relevance_metrics_report_partial_coverage(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "relevance_scored=3/4" in captured.out
     assert "Relevance rows excluded (incomplete labels): 1" in captured.out
+
+
+def test_relevance_support_counts_positive_gold_labels_only(tmp_path, capsys):
+    path = _write_csv(
+        tmp_path / "labels.csv",
+        [
+            _row("1", "job_interest", "job_interest", "true", "true"),
+            _row("2", "job_interest", "irrelevant", "true", "false"),
+            _row("3", "irrelevant", "job_interest", "false", "true"),
+            _row("4", "irrelevant", "irrelevant", "false", "false"),
+            _row("5", "job_interest", "job_interest", "true", ""),
+            _row("6", "irrelevant", "irrelevant", "", "false"),
+        ],
+    )
+
+    result = score.evaluate(score.load_rows(path))
+    assert result.relevance is not None
+    assert result.relevance.scored_rows == 4
+    assert result.relevance.support == 2
+    assert result.relevance.true_positives == 1
+    assert result.relevance.false_positives == 1
+    assert result.relevance.false_negatives == 1
+    assert result.relevance.precision == pytest.approx(0.5)
+    assert result.relevance.recall == pytest.approx(0.5)
+    assert result.relevance.f1 == pytest.approx(0.5)
+
+    assert score.main([str(path)]) == 0
+    captured = capsys.readouterr()
+    assert "relevance_scored=4/6" in captured.out
+    assert "Relevance rows excluded (incomplete labels): 2" in captured.out
+    relevance_row = next(
+        line
+        for line in captured.out.splitlines()
+        if line.split()[:1] == ["relevant"]
+    )
+    assert relevance_row.split()[-1] == "2"
 
 
 def test_relevance_metrics_report_zero_coverage(tmp_path, capsys):
