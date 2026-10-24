@@ -1,0 +1,386 @@
+"""Telegram Bot API notifications.
+
+This module is intentionally separate from the Telethon **user** session: it
+uses a bot token and the HTTP Bot API only. It is inert until a caller with an
+explicit token/chat id invokes it; importing it performs no network access.
+
+The bot token is kept out of ``repr``/logs and every error raised here is
+generic (no token, no message text, no request URL).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, Optional, Protocol, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ..classifier import REFERRAL_REQUEST
+
+logger = logging.getLogger(__name__)
+
+try:
+    MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+except ZoneInfoNotFoundError:  # Windows without the optional tzdata package.
+    MOSCOW_TZ = timezone(timedelta(hours=3), name="Europe/Moscow")
+MAX_QUOTE_CHARS = 300
+DEFAULT_BOT_API_BASE_URL = "https://api.telegram.org"
+DEFAULT_BOT_TIMEOUT = 10.0
+TEST_MESSAGE = "Referral Finder: test notification"
+
+_PUBLIC_TME_RE = re.compile(r"^https://t\.me/([^/]+)(?:/.*)?$")
+_PRIVATE_TME_RE = re.compile(r"^https://t\.me/c/(\d+)(?:/.*)?$")
+
+
+class NotificationError(RuntimeError):
+    """Generic Bot API failure without secrets or user content."""
+
+
+class NotificationConfigError(NotificationError):
+    """Raised when the bot token or target chat is missing."""
+
+
+@dataclass(frozen=True)
+class BotApiResponse:
+    status: int
+    body: bytes
+
+
+class BotApiTransport(Protocol):
+    def request(
+        self, method: str, token: str, payload: Dict[str, Any], timeout: float
+    ) -> BotApiResponse:
+        """Perform one Bot API method call."""
+
+
+class UrllibBotApiTransport:
+    """Standard-library Bot API transport (no extra dependency)."""
+
+    def __init__(self, base_url: str = DEFAULT_BOT_API_BASE_URL):
+        self._base_url = base_url.rstrip("/")
+
+    def request(
+        self, method: str, token: str, payload: Dict[str, Any], timeout: float
+    ) -> BotApiResponse:
+        url = f"{self._base_url}/bot{token}/{method}"
+        data = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return BotApiResponse(int(response.status), response.read())
+        except urllib.error.HTTPError as exc:
+            return BotApiResponse(int(exc.code), exc.read())
+        except urllib.error.URLError:
+            # Suppress the cause: it may contain the token-bearing URL.
+            raise NotificationError("Bot API request failed") from None
+        except Exception:
+            raise NotificationError("Bot API request failed") from None
+
+
+class AlertBotClient:
+    """Small Bot API client used by the alert-bot diagnostic CLI."""
+
+    def __init__(
+        self,
+        token: Optional[str],
+        chat_id: Optional[int] = None,
+        *,
+        base_url: str = DEFAULT_BOT_API_BASE_URL,
+        timeout: float = DEFAULT_BOT_TIMEOUT,
+        transport: Optional[BotApiTransport] = None,
+    ):
+        token = (token or "").strip()
+        if not token:
+            raise NotificationConfigError("ALERT_BOT_TOKEN is not configured")
+        self._token = token
+        self._chat_id = None if chat_id is None else int(chat_id)
+        self._timeout = float(timeout)
+        self._transport = transport or UrllibBotApiTransport(base_url)
+
+    @property
+    def chat_id(self) -> Optional[int]:
+        return self._chat_id
+
+    def __repr__(self) -> str:
+        return f"AlertBotClient(chat_id={self._chat_id!r}, token='***')"
+
+    def send_test_message(self) -> None:
+        """Send exactly one test message to the configured ``ALERT_CHAT_ID``."""
+        self.send_message(TEST_MESSAGE)
+
+    def send_message(self, text: str, parse_mode: Optional[str] = None) -> None:
+        """Send one text message to the configured ``ALERT_CHAT_ID``."""
+        if self._chat_id is None:
+            raise NotificationConfigError("ALERT_CHAT_ID is not configured")
+        payload = {
+            "chat_id": self._chat_id,
+            "text": str(text),
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = str(parse_mode)
+        self._call("sendMessage", payload)
+
+    def get_chat_ids(self) -> Tuple[int, ...]:
+        """Return numeric chat ids visible in pending Bot API updates.
+
+        This is the diagnostic path for ``/start``: the user starts the bot, the
+        caller reads the update, and only the numeric chat id is returned. No
+        message text is exposed by this method.
+        """
+        result = self._call(
+            "getUpdates", {"timeout": 0, "allowed_updates": ["message"]}
+        )
+        if not isinstance(result, list):
+            return ()
+
+        chat_ids = []
+        for update in result:
+            if not isinstance(update, dict):
+                continue
+            for key in ("message", "edited_message", "channel_post"):
+                payload = update.get(key)
+                if not isinstance(payload, dict):
+                    continue
+                chat = payload.get("chat")
+                if not isinstance(chat, dict):
+                    continue
+                chat_id = chat.get("id")
+                if isinstance(chat_id, int) and not isinstance(chat_id, bool):
+                    if chat_id not in chat_ids:
+                        chat_ids.append(chat_id)
+        return tuple(chat_ids)
+
+    def _call(self, method: str, payload: Dict[str, Any]) -> Any:
+        try:
+            response = self._transport.request(
+                method, self._token, payload, self._timeout
+            )
+        except NotificationError:
+            raise
+        except Exception:
+            raise NotificationError("Bot API request failed") from None
+
+        if response.status != 200:
+            raise NotificationError(
+                f"Bot API {method} failed with HTTP {response.status}"
+            )
+
+        try:
+            data = json.loads(response.body.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            raise NotificationError("Bot API returned invalid JSON") from None
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise NotificationError(f"Bot API {method} rejected the request")
+        return data.get("result")
+
+
+def escape_html(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return html.escape(str(text), quote=False)
+
+
+def truncate_quote(text: Optional[str], limit: int = MAX_QUOTE_CHARS) -> str:
+    """Return a short single quote with a visible truncation marker."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return "текст сообщения недоступен"
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+
+def format_message_time(date_utc: Optional[int]) -> str:
+    if date_utc is None:
+        return "время недоступно"
+    try:
+        moment = datetime.fromtimestamp(int(date_utc), tz=timezone.utc)
+        return moment.astimezone(MOSCOW_TZ).strftime("%d.%m.%Y %H:%M МСК")
+    except (OverflowError, OSError, ValueError):
+        return "время недоступно"
+
+
+def chat_link_from_metadata(
+    chat_username: Optional[str], message_url: Optional[str]
+) -> Optional[str]:
+    """Return a real t.me chat link, or ``None`` when it cannot be derived."""
+    if chat_username:
+        return f"https://t.me/{str(chat_username).lstrip('@')}"
+    if not message_url:
+        return None
+    match = _PRIVATE_TME_RE.match(str(message_url))
+    if match:
+        return f"https://t.me/c/{match.group(1)}"
+    match = _PUBLIC_TME_RE.match(str(message_url))
+    if match and match.group(1) not in ("c", "s", "joinchat"):
+        return f"https://t.me/{match.group(1)}"
+    return None
+
+
+def message_link_from_metadata(message_url: Optional[str]) -> Optional[str]:
+    if not message_url:
+        return None
+    value = str(message_url)
+    if value.startswith("https://t.me/") or value.startswith("https://telegram.me/"):
+        return value
+    return None
+
+
+def chat_display_name(metadata: Dict[str, Any]) -> str:
+    title = metadata.get("chat_title")
+    if title:
+        return str(title)
+    username = metadata.get("chat_username")
+    if username:
+        return f"@{str(username).lstrip('@')}"
+    return "название чата недоступно"
+
+
+def html_link(url: Optional[str], label: str) -> str:
+    if not url:
+        return "ссылка недоступна"
+    return f'<a href="{html.escape(url, quote=True)}">{escape_html(label)}</a>'
+
+
+def format_referral_request_alert(metadata: Dict[str, Any]) -> str:
+    """Build the urgent referral alert from real source metadata (HTML)."""
+    chat_title = escape_html(chat_display_name(metadata))
+    chat_link = chat_link_from_metadata(
+        metadata.get("chat_username"), metadata.get("message_url")
+    )
+    message_link = message_link_from_metadata(metadata.get("message_url"))
+    quote = escape_html(truncate_quote(metadata.get("text")))
+    return "\n".join(
+        (
+            "<b>Новый запрос реферальной ссылки</b>",
+            "",
+            "Категория: <code>referral_request</code>",
+            f"Чат: {chat_title}",
+            f"Открыть чат: {html_link(chat_link, 'открыть чат')}",
+            f"Открыть сообщение: {html_link(message_link, 'открыть сообщение')}",
+            "",
+            "<b>Цитата:</b>",
+            f"<blockquote>{quote}</blockquote>",
+        )
+    )
+
+
+async def send_html_message(client, text: str) -> None:
+    """Send HTML via the client, tolerating older test/fake clients."""
+    try:
+        await asyncio.to_thread(
+            client.send_message, text, parse_mode="HTML"
+        )
+    except TypeError:
+        # Backward-compatible fallback for simple fake clients.
+        await asyncio.to_thread(client.send_message, text)
+
+
+class AlertNotifier:
+    """Send and persist at most one alert per message/category.
+
+    Only successful ``referral_request`` analyses are eligible. Bot API errors
+    are contained here (the caller's classification/worker continues); a failed
+    attempt is recorded and can be retried, while a sent alert is skipped
+    forever, including after a restart.
+    """
+
+    def __init__(
+        self,
+        store,
+        client: AlertBotClient,
+        *,
+        clock: Optional[Callable[[], int]] = None,
+    ):
+        self._store = store
+        self._client = client
+        self._clock = clock or (lambda: int(time.time()))
+
+    async def notify(self, chat_id: int, message_id: int, analysis) -> bool:
+        if analysis is None:
+            return False
+        if analysis.category != REFERRAL_REQUEST or analysis.relevant is not True:
+            return False
+
+        try:
+            if self._store.notification_is_sent(
+                chat_id, message_id, REFERRAL_REQUEST
+            ):
+                return False
+        except Exception:
+            # If the durable state cannot be read, do not risk a duplicate.
+            logger.exception("Failed to read alert notification state")
+            return False
+
+        try:
+            metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
+        except Exception:
+            metadata = {}
+        text = format_referral_request_alert(metadata)
+        try:
+            await send_html_message(self._client, text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Alert notification failed (%s); classification is unaffected.",
+                type(exc).__name__,
+            )
+            try:
+                self._store.mark_notification_failed(
+                    chat_id,
+                    message_id,
+                    REFERRAL_REQUEST,
+                    type(exc).__name__,
+                    failed_at_utc=self._clock(),
+                )
+            except Exception:
+                logger.exception("Failed to store alert notification failure")
+            return False
+
+        try:
+            self._store.mark_notification_sent(
+                chat_id,
+                message_id,
+                REFERRAL_REQUEST,
+                sent_at_utc=self._clock(),
+            )
+        except Exception:
+            logger.exception("Failed to store alert notification status")
+            return False
+        return True
+
+
+def alert_client_from_config(config, *, transport=None) -> Optional[AlertBotClient]:
+    """Return a client only when alerts are explicitly enabled.
+
+    This is the gate the application can use later without importing or calling
+    the Bot API while ``ALERTS_ENABLED`` is false.
+    """
+    enabled = getattr(config, "alerts_enabled", None)
+    if enabled is None:
+        enabled = getattr(config, "enabled", False)
+    if not enabled:
+        return None
+    token = getattr(config, "alert_bot_token", None)
+    if token is None:
+        token = getattr(config, "bot_token", None)
+    chat_id = getattr(config, "alert_chat_id", None)
+    if chat_id is None:
+        chat_id = getattr(config, "chat_id", None)
+    return AlertBotClient(token, chat_id, transport=transport)

@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import referral_finder.app as app_module
 from referral_finder.app import run_application
-from referral_finder.classifier import JOB_INTEREST
+from referral_finder.classifier import JOB_INTEREST, REFERRAL_REQUEST
 from referral_finder.companies import CompanyCatalogError, parse_companies
 from referral_finder.config import Config
 from referral_finder.llm import (
@@ -54,6 +55,14 @@ def provider_ok():
     return FakeProvider(
         handler=lambda request: AnalysisResult(JOB_INTEREST, True, 0.9, "ok")
     )
+
+
+class FakeAlertClient:
+    def __init__(self):
+        self.messages = []
+
+    def send_message(self, text, parse_mode=None):
+        self.messages.append(text)
 
 
 class BudgetProvider:
@@ -238,6 +247,166 @@ async def test_enabled_llm_snapshots_and_processes(tmp_path):
         assert store.get_bootstrap_state(CHAT_A)["status"] == "done"
         assert runner.events[0] == "runner.start"
         assert runner.events[-1] == "runner.shutdown"
+    finally:
+        store.close()
+
+
+async def test_live_only_mode_sets_boundary_without_bootstrap_analysis(tmp_path):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        for message_id in (1, 2):
+            seed(store, CHAT_A, message_id)
+        provider = provider_ok()
+        cfg = make_config(tmp_path, llm_bootstrap_enabled=False)
+        runner = FakeRunner([CHAT_A])
+        runner.release()
+
+        await run_application(
+            cfg,
+            store=store,
+            runner=runner,
+            provider=provider,
+            catalog=CATALOG,
+        )
+
+        state = store.get_bootstrap_state(CHAT_A)
+        assert state["status"] == "done"
+        assert state["selected_count"] == 0
+        assert state["steady_after_message_id"] == 2
+        assert provider.calls == []
+        version = effective_analysis_version(provider.prompt_version, "")
+        assert list(
+            store.iter_ai_bootstrap("fake", "fake-model", version)
+        ) == []
+    finally:
+        store.close()
+
+
+async def test_disabled_alerts_do_not_create_bot_client(tmp_path, monkeypatch):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        seed(store, CHAT_A, 1)
+        calls = []
+
+        def fail_if_called(config):
+            calls.append(config)
+            raise AssertionError("Bot API client must not be created")
+
+        monkeypatch.setattr(app_module, "alert_client_from_config", fail_if_called)
+        cfg = make_config(tmp_path, alerts_enabled=False)
+        runner = FakeRunner([CHAT_A])
+        runner.release()
+
+        await run_application(
+            cfg,
+            store=store,
+            runner=runner,
+            provider=provider_ok(),
+            catalog=CATALOG,
+        )
+
+        assert calls == []
+        assert store.get_alert_digest_state() is None
+    finally:
+        store.close()
+
+
+async def test_alerts_enabled_starts_and_stops_digest_worker(
+    tmp_path, monkeypatch
+):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        created = {}
+
+        class FakeDigestWorker:
+            def __init__(self, store, client):
+                created["started"] = False
+                created["stopped"] = False
+
+            async def start(self):
+                created["started"] = True
+
+            async def stop(self):
+                created["stopped"] = True
+
+        monkeypatch.setattr(app_module, "AlertDigestWorker", FakeDigestWorker)
+        monkeypatch.setattr(
+            app_module, "alert_client_from_config", lambda config: object()
+        )
+        cfg = make_config(
+            tmp_path,
+            llm_enabled=False,
+            alerts_enabled=True,
+            alert_bot_token="fake-token",
+            alert_chat_id=42,
+        )
+        runner = FakeRunner([CHAT_A])
+        runner.release()
+
+        await run_application(
+            cfg,
+            store=store,
+            runner=runner,
+            provider=provider_ok(),
+            catalog=CATALOG,
+        )
+
+        assert created["started"] is True
+        assert created["stopped"] is True
+    finally:
+        store.close()
+
+
+async def test_live_only_referral_request_sends_alert_through_lifecycle(
+    tmp_path, monkeypatch
+):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        seed(store, CHAT_A, 1)
+        client = FakeAlertClient()
+        monkeypatch.setattr(
+            app_module, "alert_client_from_config", lambda config: client
+        )
+        provider = FakeProvider(
+            handler=lambda request: AnalysisResult(
+                REFERRAL_REQUEST, True, 0.9, "ok"
+            )
+        )
+        cfg = make_config(
+            tmp_path,
+            llm_bootstrap_enabled=False,
+            alerts_enabled=True,
+            alert_bot_token="fake-token",
+            alert_chat_id=42,
+        )
+        runner = FakeRunner([CHAT_A])
+        created = {}
+        task = asyncio.create_task(
+            run_application(
+                cfg,
+                store=store,
+                runner=runner,
+                provider=provider,
+                catalog=CATALOG,
+                worker_factory=recording_factory(created),
+            )
+        )
+        await wait_until(lambda: "worker" in created)
+        await wait_until(lambda: created["worker"].cycles >= 1)
+        assert client.messages == []
+
+        seed(store, CHAT_A, 2)
+        await wait_until(lambda: len(client.messages) == 1)
+        runner.release()
+        await task
+
+        assert len(provider.calls) == 1  # only the new message was analysed
+        assert store.notification_is_sent(
+            CHAT_A, 2, REFERRAL_REQUEST
+        ) is True
+        assert store.get_notification(
+            CHAT_A, 1, REFERRAL_REQUEST
+        ) is None
     finally:
         store.close()
 

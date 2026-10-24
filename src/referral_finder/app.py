@@ -28,7 +28,9 @@ from typing import Optional
 from .companies import CompanyCatalogError, load_default_catalog
 from .llm.base import LLMConfigError
 from .llm.bootstrap import BootstrapSteadyWorker
+from .llm.digest import AlertDigestWorker
 from .llm.factory import provider_from_config
+from .llm.notifications import AlertNotifier, alert_client_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +53,26 @@ async def run_application(
     worker has stopped, so no background analysis can race the closed database.
     """
     worker = None
+    digest_worker = None
     primary_error: Optional[BaseException] = None
     cleanup_cancel: Optional[asyncio.CancelledError] = None
     try:
         await runner.start()
+        if getattr(config, "alerts_enabled", False):
+            try:
+                alert_client = alert_client_from_config(config)
+                if alert_client is not None:
+                    digest_worker = AlertDigestWorker(
+                        store,
+                        alert_client,
+                    )
+                    await digest_worker.start()
+            except Exception as exc:  # noqa: BLE001 - alerts must not stop Telegram
+                logger.warning(
+                    "Alert digest initialization failed (%s); continuing without digest.",
+                    type(exc).__name__,
+                )
+                digest_worker = None
         if config.llm_enabled:
             try:
                 worker = await _start_ai_worker(
@@ -85,6 +103,13 @@ async def run_application(
         # runner.shutdown(). The nested try/finally guarantees the runner is
         # cleaned up; a cancellation is remembered and re-raised afterwards.
         try:
+            if digest_worker is not None:
+                try:
+                    await digest_worker.stop()
+                except asyncio.CancelledError as exc:
+                    cleanup_cancel = exc
+                except Exception:
+                    logger.exception("Error while stopping the alert digest worker.")
             if worker is not None:
                 try:
                     await worker.stop()
@@ -169,10 +194,19 @@ async def _start_ai_worker(
             )
             return None
 
-    worker = worker_factory(
-        store,
-        provider,
-        chat_ids,
+    notifier = None
+    if getattr(config, "alerts_enabled", False):
+        try:
+            alert_client = alert_client_from_config(config)
+            if alert_client is not None:
+                notifier = AlertNotifier(store, alert_client)
+        except Exception as exc:  # noqa: BLE001 - alerts must not stop AI
+            logger.warning(
+                "Alert notifier initialization failed (%s); continuing without alerts.",
+                type(exc).__name__,
+            )
+
+    worker_kwargs = dict(
         enabled=True,
         criteria=config.llm_criteria,
         bootstrap_limit=config.llm_bootstrap_limit,
@@ -180,6 +214,15 @@ async def _start_ai_worker(
         batch_size=config.llm_batch_size,
         max_attempts=config.llm_max_attempts,
         catalog=catalog,
+        bootstrap_enabled=getattr(config, "llm_bootstrap_enabled", True),
+    )
+    if notifier is not None:
+        worker_kwargs["notifier"] = notifier
+    worker = worker_factory(
+        store,
+        provider,
+        chat_ids,
+        **worker_kwargs,
     )
     await worker.start()
     return worker

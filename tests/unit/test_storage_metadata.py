@@ -16,6 +16,8 @@ NEW_COLUMNS = (
     "message_url",
     "is_protected",
     "sender_kind",
+    "chat_title",
+    "chat_username",
 )
 
 
@@ -35,6 +37,8 @@ def make_message(**overrides) -> IncomingMessage:
         "sender_display_name": "Иван Петров",
         "message_url": "https://t.me/grp/5/1",
         "is_protected": 0,
+        "chat_title": "Work Chat",
+        "chat_username": "grp",
     }
     data.update(overrides)
     return IncomingMessage(**data)
@@ -76,6 +80,8 @@ def test_save_stores_topic_and_sender_metadata(tmp_path):
         assert metadata["sender_display_name"] == "Иван Петров"
         assert metadata["message_url"] == "https://t.me/grp/5/1"
         assert metadata["is_protected"] == 0
+        assert metadata["chat_title"] == "Work Chat"
+        assert metadata["chat_username"] == "grp"
 
 
 def test_duplicate_fills_missing_metadata_without_touching_text(tmp_path):

@@ -57,6 +57,7 @@ class AiWorker:
         enabled: bool = False,
         wait: Optional[Callable[[], Awaitable[None]]] = None,
         catalog=None,
+        notifier=None,
     ):
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
@@ -73,6 +74,7 @@ class AiWorker:
         self._max_attempts = max_attempts
         self._enabled = enabled
         self._catalog = catalog
+        self._notifier = notifier
         self._wait = wait or self._default_wait
         self._service = MessageAnalysisService(
             store, provider, enabled=enabled, criteria=criteria, catalog=catalog
@@ -150,7 +152,10 @@ class AiWorker:
                 if self._stop.is_set():
                     return
                 try:
-                    await self._service.analyze(chat_id, message_id, text)
+                    outcome = await self._service.analyze(
+                        chat_id, message_id, text
+                    )
+                    await self._notify(chat_id, message_id, outcome)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -162,6 +167,21 @@ class AiWorker:
                 self.processed += 1
 
             await self._wait_once()
+
+    async def _notify(self, chat_id, message_id, outcome) -> None:
+        """Best-effort alert hook; never affects classification or the worker."""
+        if self._notifier is None:
+            return
+        try:
+            await self._notifier.notify(
+                chat_id, message_id, getattr(outcome, "analysis", None)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # AlertNotifier already contains normal Bot API failures. This is a
+            # last-resort guard so an alert bug can never stop analysis.
+            logger.exception("AI worker alert notification failed")
 
     def _next_batch(self) -> List[PendingRow]:
         """Return one bounded, materialised batch of pending messages.

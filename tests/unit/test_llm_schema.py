@@ -85,6 +85,35 @@ def test_prompt_lists_company_contact_search():
     assert "weak signal" in text
 
 
+def test_prompt_rejects_current_job_praise_as_job_interest():
+    from referral_finder.llm.prompt import system_instructions
+
+    text = system_instructions().casefold()
+    assert "положительный отзыв" in text or "positive comment" in text
+    assert "current job" in text
+    assert "not job_interest" in text
+    assert "как же хорошо работать курьером" in text
+
+
+def test_prompt_keeps_wish_to_work_at_specific_company_as_job_interest():
+    from referral_finder.llm.prompt import system_instructions
+
+    text = system_instructions().casefold()
+    assert "specific company" in text
+    assert "вот бы поработать курьером в магните" in text
+    assert "can be job_interest" in text
+
+
+def test_prompt_requires_explicit_job_seeking_signal():
+    from referral_finder.llm.prompt import system_instructions
+
+    text = system_instructions().casefold()
+    assert "explicit job-seeking, job-change or start-work signal" in text
+    assert "salary" in text
+    assert "working conditions" in text
+    assert "not enough on its own" in text
+
+
 @pytest.mark.parametrize(
     "payload",
     [

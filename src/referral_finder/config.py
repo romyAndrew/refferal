@@ -53,6 +53,15 @@ DEFAULT_LLM_MAX_API_REQUESTS_PER_DAY = 10000
 # snapshot (analysed without prefilter; older history is never auto-analysed).
 DEFAULT_LLM_BOOTSTRAP_LIMIT = 200
 
+# Keep the historical bootstrap behavior by default. When disabled, startup
+# fixes only a per-chat steady boundary (after history sync) and never sends old
+# history to the provider.
+DEFAULT_LLM_BOOTSTRAP_ENABLED = True
+
+# Telegram Bot API alerts (not connected to the classifier in this stage).
+DEFAULT_ALERTS_ENABLED = False
+DEFAULT_ALERT_DIGEST_INTERVAL_HOURS = 12.0
+
 REQUIRED_VARS = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_PATH")
 
 TITLE_PREFIX = "title:"
@@ -140,6 +149,31 @@ def parse_chat_entries(chats: Iterable[str]) -> ChatEntries:
 
 
 @dataclass(frozen=True)
+class AlertConfig:
+    """Telegram Bot API alert settings, independent of Telegram user config.
+
+    The bot token never appears in the automatic dataclass repr. ``enabled`` is
+    false by default, so importing/loading the application never contacts the
+    Bot API.
+    """
+
+    enabled: bool = DEFAULT_ALERTS_ENABLED
+    bot_token: Optional[str] = field(default=None, repr=False)
+    chat_id: Optional[int] = None
+    digest_interval_hours: float = DEFAULT_ALERT_DIGEST_INTERVAL_HOURS
+
+    def safe_repr(self) -> str:
+        token_state = "'***'" if self.bot_token else "None"
+        return (
+            "AlertConfig("
+            f"enabled={self.enabled}, "
+            f"chat_id={self.chat_id}, "
+            f"digest_interval_hours={self.digest_interval_hours}, "
+            f"bot_token={token_state})"
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     """Validated application configuration."""
 
@@ -167,10 +201,17 @@ class Config:
     llm_max_attempts: int = DEFAULT_LLM_MAX_ATTEMPTS
     llm_max_api_requests_per_day: int = DEFAULT_LLM_MAX_API_REQUESTS_PER_DAY
     llm_bootstrap_limit: int = DEFAULT_LLM_BOOTSTRAP_LIMIT
+    llm_bootstrap_enabled: bool = DEFAULT_LLM_BOOTSTRAP_ENABLED
+    alerts_enabled: bool = DEFAULT_ALERTS_ENABLED
+    # Keep the bot token out of the automatic dataclass repr.
+    alert_bot_token: Optional[str] = field(default=None, repr=False)
+    alert_chat_id: Optional[int] = None
+    alert_digest_interval_hours: float = DEFAULT_ALERT_DIGEST_INTERVAL_HOURS
 
     def safe_repr(self) -> str:
-        """Representation that never exposes the API hash or the LLM key."""
+        """Representation that never exposes the API hash or secret tokens."""
         key_state = "'***'" if self.llm_api_key else "None"
+        alert_token_state = "'***'" if self.alert_bot_token else "None"
         return (
             "Config("
             f"api_id={self.api_id}, "
@@ -184,7 +225,10 @@ class Config:
             f"llm_enabled={self.llm_enabled}, "
             f"llm_provider='{self.llm_provider}', "
             f"llm_model='{self.llm_model}', "
-            f"llm_api_key={key_state})"
+            f"llm_bootstrap_enabled={self.llm_bootstrap_enabled}, "
+            f"llm_api_key={key_state}, "
+            f"alerts_enabled={self.alerts_enabled}, "
+            f"alert_bot_token={alert_token_state})"
         )
 
 
@@ -228,6 +272,41 @@ def resolve_llm_max_api_requests_per_day(env: Mapping[str, str]) -> int:
     if value < 1:
         raise ConfigError("LLM_MAX_API_REQUESTS_PER_DAY must be at least 1")
     return value
+
+
+def _alert_config_from_env(env: Mapping[str, str]) -> AlertConfig:
+    enabled = _as_bool(_get(env, "ALERTS_ENABLED"), DEFAULT_ALERTS_ENABLED)
+
+    raw_chat_id = _get(env, "ALERT_CHAT_ID")
+    chat_id = None
+    if raw_chat_id is not None:
+        try:
+            chat_id = int(raw_chat_id)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("ALERT_CHAT_ID must be an integer") from exc
+
+    digest_interval_hours = _as_float(
+        _get(env, "ALERT_DIGEST_INTERVAL_HOURS"),
+        DEFAULT_ALERT_DIGEST_INTERVAL_HOURS,
+    )
+    if digest_interval_hours <= 0:
+        raise ConfigError("ALERT_DIGEST_INTERVAL_HOURS must be positive")
+
+    return AlertConfig(
+        enabled=enabled,
+        bot_token=_get(env, "ALERT_BOT_TOKEN"),
+        chat_id=chat_id,
+        digest_interval_hours=digest_interval_hours,
+    )
+
+
+def load_alert_config(
+    env: Optional[Mapping[str, str]] = None, *, env_file: Optional[str] = None
+) -> AlertConfig:
+    """Load only the Bot API alert settings (no Telegram user credentials)."""
+    if env is None:
+        env = resolve_environment(env_file=env_file)
+    return _alert_config_from_env(env)
 
 
 def parse_chats_file(path: Path) -> Tuple[str, ...]:
@@ -319,6 +398,11 @@ def load_config(
     if llm_bootstrap_limit < 1:
         raise ConfigError("LLM_BOOTSTRAP_LIMIT must be at least 1")
 
+    llm_bootstrap_enabled = _as_bool(
+        _get(env, "LLM_BOOTSTRAP_ENABLED"), DEFAULT_LLM_BOOTSTRAP_ENABLED
+    )
+    alert_config = _alert_config_from_env(env)
+
     if chats_file is not None:
         chats_path = Path(chats_file).expanduser()
     else:
@@ -354,4 +438,9 @@ def load_config(
         llm_max_attempts=llm_max_attempts,
         llm_max_api_requests_per_day=llm_max_api_requests_per_day,
         llm_bootstrap_limit=llm_bootstrap_limit,
+        llm_bootstrap_enabled=llm_bootstrap_enabled,
+        alerts_enabled=alert_config.enabled,
+        alert_bot_token=alert_config.bot_token,
+        alert_chat_id=alert_config.chat_id,
+        alert_digest_interval_hours=alert_config.digest_interval_hours,
     )

@@ -13,6 +13,10 @@ This module drives the two analysis phases for the configured/allowed chats:
   company catalog, exactly like the existing pipeline, so history beyond the
   bootstrap window can never enter the steady stream.
 
+With ``bootstrap_enabled=False`` the bootstrap phase is skipped entirely: startup
+fixes only the steady boundary after history sync, and no old history is sent to
+the provider.
+
 The worker does not create its own request counter: it shares the provider's
 persistent :class:`~referral_finder.llm.budget.ApiRequestBudget`. When the daily
 UTC budget is exhausted, nothing is deleted and no analysis attempt is recorded;
@@ -63,6 +67,8 @@ class BootstrapSteadyWorker:
         wait: Optional[Callable[[], Awaitable[None]]] = None,
         catalog=None,
         clock: Optional[Callable[[], int]] = None,
+        bootstrap_enabled: bool = True,
+        notifier=None,
     ):
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
@@ -82,7 +88,9 @@ class BootstrapSteadyWorker:
         self._batch_size = batch_size
         self._max_attempts = max_attempts
         self._enabled = enabled
+        self._bootstrap_enabled = bool(bootstrap_enabled)
         self._catalog = catalog
+        self._notifier = notifier
         self._clock = clock
         self._wait = wait or self._default_wait
         self._service = MessageAnalysisService(
@@ -127,15 +135,23 @@ class BootstrapSteadyWorker:
         return effective_analysis_version(self._provider.prompt_version, self._criteria)
 
     def snapshot(self) -> list:
-        """Fix the per-chat bootstrap snapshot (idempotent across restarts).
+        """Fix the per-chat startup state (idempotent across restarts).
 
-        Must be called only after the normal history sync, so the high-water
-        mark reflects everything already stored. Calling it again reuses the
-        existing state instead of re-picking a different snapshot.
+        In bootstrap mode this fixes the fixed per-chat snapshot and the steady
+        high-water mark. In live-only mode (``bootstrap_enabled=False``) it fixes
+        only the high-water mark and selects no bootstrap items, so old history
+        is never sent to the provider. Must be called only after the normal
+        history sync. Calling it again reuses the existing state instead of
+        moving the boundary forward.
         """
-        summaries = self._store.snapshot_bootstrap(
-            self._chat_ids, limit=self._bootstrap_limit, clock=self._clock
-        )
+        if self._bootstrap_enabled:
+            summaries = self._store.snapshot_bootstrap(
+                self._chat_ids, limit=self._bootstrap_limit, clock=self._clock
+            )
+        else:
+            summaries = self._store.initialize_steady_boundary(
+                self._chat_ids, clock=self._clock
+            )
         self._snapshotted = True
         return summaries
 
@@ -151,6 +167,8 @@ class BootstrapSteadyWorker:
             return
         if not self._snapshotted:
             self.snapshot()
+        if not self._bootstrap_enabled:
+            self._bootstrap_done = True
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="ai-bootstrap-worker")
 
@@ -173,6 +191,8 @@ class BootstrapSteadyWorker:
     async def _run(self) -> None:
         if not self._snapshotted:
             self.snapshot()
+        if not self._bootstrap_enabled:
+            self._bootstrap_done = True
         while not self._stop.is_set():
             try:
                 if not self._bootstrap_done:
@@ -208,6 +228,7 @@ class BootstrapSteadyWorker:
             outcome = await self._service.analyze(
                 chat_id, message_id, text, bypass_prefilter=True
             )
+            await self._notify(chat_id, message_id, outcome)
             if outcome.status == STATUS_BUDGET_EXHAUSTED:
                 # Keep the phase: nothing is deleted and no attempt is recorded,
                 # so the item stays queued for the next UTC day.
@@ -247,9 +268,23 @@ class BootstrapSteadyWorker:
             if self._stop.is_set():
                 return
             outcome = await self._service.analyze(chat_id, message_id, text)
+            await self._notify(chat_id, message_id, outcome)
             if outcome.status == STATUS_BUDGET_EXHAUSTED:
                 return
             self.steady_processed += 1
+
+    async def _notify(self, chat_id, message_id, outcome) -> None:
+        """Best-effort alert for a successful analysis; never breaks the phase."""
+        if self._notifier is None:
+            return
+        try:
+            await self._notifier.notify(
+                chat_id, message_id, getattr(outcome, "analysis", None)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AI worker alert notification failed")
 
     def _steady_batch(self) -> List[PendingRow]:
         for chunk in self._store.iter_ai_unprocessed(

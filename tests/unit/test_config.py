@@ -255,9 +255,75 @@ def test_llm_bootstrap_limit_default_and_override(tmp_path):
 
 def test_llm_bootstrap_limit_invalid_raises(tmp_path):
     chats = tmp_path / "chats.txt"
-    for bad in ("0", "-1", "many"):
+    for bad in ("0", "-1", "not-a-number"):
         with pytest.raises(ConfigError):
             load_config(make_env(LLM_BOOTSTRAP_LIMIT=bad), chats_file=chats)
+
+
+def test_llm_bootstrap_enabled_default_and_override(tmp_path):
+    chats = tmp_path / "chats.txt"
+    assert load_config(make_env(), chats_file=chats).llm_bootstrap_enabled is True
+    config = load_config(
+        make_env(LLM_BOOTSTRAP_ENABLED="false"), chats_file=chats
+    )
+    assert config.llm_bootstrap_enabled is False
+    with pytest.raises(ConfigError):
+        load_config(
+            make_env(LLM_BOOTSTRAP_ENABLED="maybe"), chats_file=chats
+        )
+
+
+def test_alert_defaults_overrides_and_secret_repr(tmp_path):
+    chats = tmp_path / "chats.txt"
+    default = load_config(make_env(), chats_file=chats)
+    assert default.alerts_enabled is False
+    assert default.alert_bot_token is None
+    assert default.alert_chat_id is None
+    assert default.alert_digest_interval_hours == 12.0
+
+    config = load_config(
+        make_env(
+            ALERTS_ENABLED="true",
+            ALERT_BOT_TOKEN="BOT_SECRET_TOKEN",
+            ALERT_CHAT_ID="123456",
+            ALERT_DIGEST_INTERVAL_HOURS="6",
+        ),
+        chats_file=chats,
+    )
+    assert config.alerts_enabled is True
+    assert config.alert_bot_token == "BOT_SECRET_TOKEN"
+    assert config.alert_chat_id == 123456
+    assert config.alert_digest_interval_hours == 6.0
+    assert "BOT_SECRET_TOKEN" not in repr(config)
+    assert "BOT_SECRET_TOKEN" not in config.safe_repr()
+    assert "***" in config.safe_repr()
+
+
+def test_load_alert_config_does_not_require_telegram_credentials():
+    from referral_finder.config import load_alert_config
+
+    settings = load_alert_config(
+        {
+            "ALERTS_ENABLED": "true",
+            "ALERT_BOT_TOKEN": "BOT_SECRET_TOKEN",
+            "ALERT_CHAT_ID": "-100123",
+        }
+    )
+    assert settings.enabled is True
+    assert settings.bot_token == "BOT_SECRET_TOKEN"
+    assert settings.chat_id == -100123
+    assert settings.digest_interval_hours == 12.0
+    assert "BOT_SECRET_TOKEN" not in repr(settings)
+    assert "BOT_SECRET_TOKEN" not in settings.safe_repr()
+
+
+def test_alert_id_and_interval_validation():
+    from referral_finder.config import load_alert_config
+
+    with pytest.raises(ConfigError):
+        load_alert_config({"ALERT_CHAT_ID": "not-a-number"})
+    with pytest.raises(ConfigError):
+        load_alert_config({"ALERT_DIGEST_INTERVAL_HOURS": "0"})
 
 
 def test_resolve_llm_max_api_requests_per_day_default_and_override():

@@ -14,7 +14,7 @@ from typing import Dict, List, Sequence
 
 from .base import LLMRequest
 
-PROMPT_VERSION = "prompt-2026.11"
+PROMPT_VERSION = "prompt-2026.12"
 
 _SYSTEM_INSTRUCTIONS = (
     "You classify a single message for a courier-job / referral lead finder. "
@@ -26,8 +26,16 @@ _SYSTEM_INSTRUCTIONS = (
     "Distinguish the intents carefully: "
     "referral_request = the author explicitly asks for a referral link/code or "
     "how to register through one; "
-    "job_interest = the author looks for a courier/job or asks about employment "
-    "conditions; "
+    "job_interest = the author clearly signals an intention to get, change or "
+    "start a job (for example by asking how to apply, saying they are looking "
+    "for work, or expressing a wish to work in a specific company or role). "
+    "A positive comment about the author's current job is NOT job_interest. "
+    "Discussing salary, pay, working conditions or a job in general is NOT "
+    "enough on its own; require an explicit job-seeking, job-change or start-work "
+    "signal. "
+    "For example, 'Как же хорошо работать курьером' is a positive comment, not "
+    "job_interest, while 'Вот бы поработать курьером в магните' expresses a wish "
+    "to work in a specific company and can be job_interest. "
     "company_contact_search = the author looks for a person, employee, colleague "
     "or acquaintance connected to a specific company or service (for example "
     "'who works at X?', 'do you know anyone at X?'), and does NOT ask for a job "

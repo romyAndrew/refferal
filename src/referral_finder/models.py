@@ -45,6 +45,8 @@ class IncomingMessage:
     message_url: Optional[str] = None
     is_protected: Optional[int] = None
     sender_kind: Optional[str] = None
+    chat_title: Optional[str] = None
+    chat_username: Optional[str] = None
 
 
 def _sender_fields(obj) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
@@ -201,6 +203,12 @@ def incoming_from_object(
     topic_id = extract_topic_id(obj, chat_entity)
     username, first_name, last_name, display_name = _sender_fields(obj)
     kind = sender_kind(obj)
+    chat_title = (
+        getattr(chat_entity, "title", None) if chat_entity is not None else None
+    )
+    chat_username = (
+        getattr(chat_entity, "username", None) if chat_entity is not None else None
+    )
 
     return IncomingMessage(
         chat_id=int(obj.chat_id),
@@ -218,6 +226,8 @@ def incoming_from_object(
         message_url=build_message_url(obj, chat_entity, topic_id),
         is_protected=compute_protected(obj, chat_entity),
         sender_kind=kind,
+        chat_title=chat_title,
+        chat_username=chat_username,
     )
 
 

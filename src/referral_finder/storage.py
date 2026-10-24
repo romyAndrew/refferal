@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS messages (
     message_url         TEXT,
     is_protected        INTEGER,
     sender_kind         TEXT,
+    chat_title          TEXT,
+    chat_username       TEXT,
     PRIMARY KEY (chat_id, message_id)
 )
 """
@@ -78,15 +80,18 @@ _MIGRATION_COLUMNS = (
     ("message_url", "TEXT"),
     ("is_protected", "INTEGER"),
     ("sender_kind", "TEXT"),
+    ("chat_title", "TEXT"),
+    ("chat_username", "TEXT"),
 )
 
 _INSERT = """
 INSERT INTO messages (
     chat_id, message_id, date_utc, received_at_utc, text, sender_id,
     topic_id, topic_title, sender_username, sender_first_name, sender_last_name,
-    sender_display_name, message_url, is_protected, sender_kind
+    sender_display_name, message_url, is_protected, sender_kind,
+    chat_title, chat_username
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(chat_id, message_id) DO NOTHING
 """
 
@@ -102,7 +107,9 @@ UPDATE messages SET
     sender_display_name = COALESCE(sender_display_name, ?),
     message_url         = COALESCE(message_url, ?),
     is_protected        = COALESCE(is_protected, ?),
-    sender_kind         = COALESCE(sender_kind, ?)
+    sender_kind         = COALESCE(sender_kind, ?),
+    chat_title          = COALESCE(chat_title, ?),
+    chat_username       = COALESCE(chat_username, ?)
 WHERE chat_id = ? AND message_id = ?
 """
 
@@ -128,12 +135,14 @@ _METADATA_COLUMNS = (
     "message_url",
     "is_protected",
     "sender_kind",
+    "chat_title",
+    "chat_username",
 )
 
 _SELECT_METADATA = """
 SELECT topic_id, topic_title, sender_username, sender_first_name,
        sender_last_name, sender_display_name, message_url, is_protected,
-       sender_kind
+       sender_kind, chat_title, chat_username
 FROM messages
 WHERE chat_id = ? AND message_id = ?
 """
@@ -233,6 +242,204 @@ _PREFILTER_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_prefilter_version_matched "
     "ON message_prefilter(prefilter_version, matched)"
 )
+
+# Outbound alert status, stored separately from analysis and source messages.
+# The primary key makes a successful alert idempotent across restarts and
+# analysis re-runs for the same message/category.
+_NOTIFICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS message_notifications (
+    chat_id        INTEGER NOT NULL,
+    message_id     INTEGER NOT NULL,
+    category       TEXT    NOT NULL,
+    status         TEXT    NOT NULL,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    error          TEXT,
+    created_at_utc INTEGER NOT NULL,
+    updated_at_utc INTEGER NOT NULL,
+    sent_at_utc    INTEGER,
+    PRIMARY KEY (chat_id, message_id, category),
+    FOREIGN KEY (chat_id, message_id) REFERENCES messages(chat_id, message_id)
+)
+"""
+
+_SELECT_NOTIFICATION = """
+SELECT chat_id, message_id, category, status, attempts, error,
+       created_at_utc, updated_at_utc, sent_at_utc
+FROM message_notifications
+WHERE chat_id = ? AND message_id = ? AND category = ?
+"""
+
+_MARK_NOTIFICATION_SENT = """
+INSERT INTO message_notifications (
+    chat_id, message_id, category, status, attempts, error,
+    created_at_utc, updated_at_utc, sent_at_utc
+)
+VALUES (?, ?, ?, 'sent', 1, NULL, ?, ?, ?)
+ON CONFLICT(chat_id, message_id, category) DO UPDATE SET
+    status = 'sent',
+    attempts = message_notifications.attempts + 1,
+    error = NULL,
+    updated_at_utc = excluded.updated_at_utc,
+    sent_at_utc = excluded.sent_at_utc
+"""
+
+_MARK_NOTIFICATION_FAILED = """
+INSERT INTO message_notifications (
+    chat_id, message_id, category, status, attempts, error,
+    created_at_utc, updated_at_utc, sent_at_utc
+)
+VALUES (?, ?, ?, 'failed', 1, ?, ?, ?, NULL)
+ON CONFLICT(chat_id, message_id, category) DO UPDATE SET
+    status = 'failed',
+    attempts = message_notifications.attempts + 1,
+    error = excluded.error,
+    updated_at_utc = excluded.updated_at_utc,
+    sent_at_utc = NULL
+WHERE message_notifications.status != 'sent'
+"""
+
+# Fixed-slot digest state/membership. Activation time is stored once so enabling
+# digests never sweeps old analyses; delivered message ids and slot ids are
+# durable and exclude already-delivered results from later digests.
+_ALERT_DIGEST_STATE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS alert_digest_state (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    activated_at_utc  INTEGER NOT NULL,
+    next_due_at_utc   INTEGER NOT NULL,
+    last_sent_at_utc  INTEGER,
+    last_slot_id      TEXT,
+    last_slot_end_utc INTEGER,
+    last_error        TEXT,
+    updated_at_utc    INTEGER NOT NULL
+)
+"""
+
+_ALERT_DIGEST_STATE_MIGRATION_COLUMNS = (
+    ("last_slot_id", "TEXT"),
+    ("last_slot_end_utc", "INTEGER"),
+)
+
+_ALERT_DIGEST_SLOT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS alert_digest_slot (
+    slot_id          TEXT PRIMARY KEY,
+    slot_end_utc     INTEGER NOT NULL,
+    period_start_utc INTEGER NOT NULL,
+    period_end_utc   INTEGER NOT NULL,
+    status           TEXT    NOT NULL,
+    error            TEXT,
+    sent_at_utc      INTEGER,
+    updated_at_utc   INTEGER NOT NULL
+)
+"""
+
+_ALERT_DIGEST_ITEM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS alert_digest_item (
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    category    TEXT    NOT NULL,
+    sent_at_utc INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id),
+    FOREIGN KEY (chat_id, message_id) REFERENCES messages(chat_id, message_id)
+)
+"""
+
+_INSERT_ALERT_DIGEST_STATE = """
+INSERT INTO alert_digest_state (
+    id, activated_at_utc, next_due_at_utc, last_sent_at_utc,
+    last_slot_id, last_slot_end_utc, last_error, updated_at_utc
+)
+VALUES (1, ?, ?, NULL, NULL, NULL, NULL, ?)
+ON CONFLICT(id) DO NOTHING
+"""
+
+_SELECT_ALERT_DIGEST_STATE = """
+SELECT activated_at_utc, next_due_at_utc, last_sent_at_utc,
+       last_slot_id, last_slot_end_utc, last_error, updated_at_utc
+FROM alert_digest_state
+WHERE id = 1
+"""
+
+_UPDATE_ALERT_DIGEST_SLOT = """
+UPDATE alert_digest_state
+SET next_due_at_utc = ?, last_slot_id = ?, last_slot_end_utc = ?,
+    last_sent_at_utc = COALESCE(?, last_sent_at_utc),
+    last_error = NULL, updated_at_utc = ?
+WHERE id = 1
+"""
+
+# Compatibility helpers retained for older callers from the interval scheduler.
+_UPDATE_ALERT_DIGEST_DUE = """
+UPDATE alert_digest_state
+SET next_due_at_utc = ?, last_error = NULL, updated_at_utc = ?
+WHERE id = 1
+"""
+
+_UPDATE_ALERT_DIGEST_SENT = """
+UPDATE alert_digest_state
+SET next_due_at_utc = ?, last_sent_at_utc = ?, last_error = NULL,
+    updated_at_utc = ?
+WHERE id = 1
+"""
+
+_UPDATE_ALERT_DIGEST_ERROR = """
+UPDATE alert_digest_state
+SET last_error = ?, updated_at_utc = ?
+WHERE id = 1
+"""
+
+_UPSERT_ALERT_DIGEST_SLOT = """
+INSERT INTO alert_digest_slot (
+    slot_id, slot_end_utc, period_start_utc, period_end_utc, status, error,
+    sent_at_utc, updated_at_utc
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(slot_id) DO UPDATE SET
+    status = excluded.status,
+    error = excluded.error,
+    sent_at_utc = excluded.sent_at_utc,
+    updated_at_utc = excluded.updated_at_utc
+"""
+
+_SELECT_ALERT_DIGEST_SLOT = """
+SELECT slot_id, slot_end_utc, period_start_utc, period_end_utc, status,
+       error, sent_at_utc, updated_at_utc
+FROM alert_digest_slot
+WHERE slot_id = ?
+"""
+
+_SELECT_ALERT_DIGEST_PENDING = """
+SELECT latest.chat_id, latest.message_id, latest.category,
+       latest.analyzed_at_utc, m.date_utc, m.text, m.message_url,
+       m.topic_title, m.chat_title, m.chat_username
+FROM (
+    SELECT a.chat_id, a.message_id, a.category, a.analyzed_at_utc,
+           ROW_NUMBER() OVER (
+               PARTITION BY a.chat_id, a.message_id
+               ORDER BY a.analyzed_at_utc DESC,
+                        a.provider, a.model, a.prompt_version
+           ) AS rn
+    FROM message_ai_analysis a
+    WHERE a.status = 'ok' AND a.relevant = 1
+) latest
+JOIN messages m
+    ON m.chat_id = latest.chat_id AND m.message_id = latest.message_id
+WHERE latest.rn = 1
+  AND latest.category IN ({placeholders})
+  AND latest.analyzed_at_utc >= ?
+  AND latest.analyzed_at_utc < ?
+  AND NOT EXISTS (
+      SELECT 1 FROM alert_digest_item d
+      WHERE d.chat_id = latest.chat_id
+        AND d.message_id = latest.message_id
+  )
+ORDER BY latest.category, m.date_utc, latest.chat_id, latest.message_id
+"""
+
+_INSERT_ALERT_DIGEST_ITEM = """
+INSERT INTO alert_digest_item (chat_id, message_id, category, sent_at_utc)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(chat_id, message_id) DO NOTHING
+"""
 
 _INSERT_PREFILTER = """
 INSERT INTO message_prefilter (
@@ -493,6 +700,18 @@ VALUES (?, ?, ?)
 ON CONFLICT(chat_id, message_id) DO NOTHING
 """
 
+# Live-only startup: fix a boundary without selecting any bootstrap items. The
+# insert is a no-op when state already exists, so a restart never moves the
+# boundary forward over messages stored while the application was offline.
+_INSERT_STEADY_BOUNDARY = """
+INSERT INTO ai_bootstrap_state (
+    chat_id, status, available_count, selected_count, steady_after_message_id,
+    created_at_utc, updated_at_utc
+)
+VALUES (?, 'done', ?, 0, ?, ?, ?)
+ON CONFLICT(chat_id) DO NOTHING
+"""
+
 # Bootstrap selection: the fixed snapshot items, no prefilter join (bootstrap
 # bypasses prefilter); AI success/attempts still bound repeats.
 _SELECT_AI_BOOTSTRAP = """
@@ -652,6 +871,11 @@ class MessageStore:
         self._migrate_ai_analysis()
         self._conn.execute(_PREFILTER_SCHEMA)
         self._conn.execute(_PREFILTER_INDEX)
+        self._conn.execute(_NOTIFICATION_SCHEMA)
+        self._conn.execute(_ALERT_DIGEST_STATE_SCHEMA)
+        self._migrate_alert_digest_state()
+        self._conn.execute(_ALERT_DIGEST_SLOT_SCHEMA)
+        self._conn.execute(_ALERT_DIGEST_ITEM_SCHEMA)
         self._conn.execute(_BOOTSTRAP_SCHEMA)
         self._conn.execute(_BOOTSTRAP_ITEM_SCHEMA)
         self._conn.execute(_BOOTSTRAP_ITEM_INDEX)
@@ -679,6 +903,19 @@ class MessageStore:
                     f"ALTER TABLE message_ai_analysis ADD COLUMN {name} {declaration}"
                 )
 
+    def _migrate_alert_digest_state(self) -> None:
+        existing = {
+            row[1]
+            for row in self._conn.execute(
+                "PRAGMA table_info(alert_digest_state)"
+            )
+        }
+        for name, declaration in _ALERT_DIGEST_STATE_MIGRATION_COLUMNS:
+            if name not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE alert_digest_state ADD COLUMN {name} {declaration}"
+                )
+
     @property
     def db_path(self) -> Path:
         return self._db_path
@@ -701,12 +938,14 @@ class MessageStore:
             message.message_url,
             message.is_protected,
             message.sender_kind,
+            message.chat_title,
+            message.chat_username,
         )
 
     @staticmethod
     def _metadata_values(row: tuple) -> tuple:
-        """The metadata columns (indices 6..14) of an insert row."""
-        return row[6:15]
+        """The metadata columns (indices 6..16) of an insert row."""
+        return row[6:17]
 
     def save(self, message: IncomingMessage) -> bool:
         """Insert ``message``, returning ``True`` if a new row was written.
@@ -1017,6 +1256,57 @@ class MessageStore:
             )
         return summaries
 
+    def initialize_steady_boundary(
+        self, chat_ids: Iterable[int], clock: Optional[Callable[[], float]] = None
+    ) -> list:
+        """Fix a per-chat monitoring boundary without creating bootstrap items.
+
+        Used by live-only startup (``LLM_BOOTSTRAP_ENABLED=false``): every
+        message already stored up to the current maximum id is treated as old
+        history and is never sent to the provider. The insert is idempotent, so a
+        restart keeps the original boundary and messages stored while offline
+        (which have higher ids) remain eligible for steady analysis.
+
+        Returns a list of summary dicts (one per chat).
+        """
+        now = int((clock or time.time)())
+        summaries = []
+        for chat_id in chat_ids:
+            chat_id = int(chat_id)
+            existing = self._conn.execute(
+                _SELECT_BOOTSTRAP_STATE, (chat_id,)
+            ).fetchone()
+            if existing is not None:
+                summaries.append(
+                    self._bootstrap_state_dict(existing, created=False)
+                )
+                continue
+
+            available = int(
+                self._conn.execute(_COUNT_TEXT_MESSAGES, (chat_id,)).fetchone()[0]
+            )
+            boundary = int(
+                self._conn.execute(_SELECT_MAX_MESSAGE_ID, (chat_id,)).fetchone()[0]
+            )
+            self._conn.execute(
+                _INSERT_STEADY_BOUNDARY,
+                (chat_id, available, boundary, now, now),
+            )
+            self._conn.commit()
+            summaries.append(
+                {
+                    "chat_id": chat_id,
+                    "status": "done",
+                    "available_count": available,
+                    "selected_count": 0,
+                    "steady_after_message_id": boundary,
+                    "created_at_utc": now,
+                    "updated_at_utc": now,
+                    "created": True,
+                }
+            )
+        return summaries
+
     @staticmethod
     def _bootstrap_state_dict(row, *, created: bool = False) -> dict:
         return {
@@ -1189,6 +1479,294 @@ class MessageStore:
             "matched": bool(row[1]),
             "matched_rules": row[2],
             "checked_at_utc": int(row[3]),
+        }
+
+    # --- outbound alert status ---------------------------------------------
+
+    def get_notification(
+        self, chat_id, message_id, category
+    ) -> Optional[dict]:
+        """Return the stored alert status for one message/category, or ``None``."""
+        row = self._conn.execute(
+            _SELECT_NOTIFICATION,
+            (int(chat_id), int(message_id), str(category)),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "chat_id": int(row[0]),
+            "message_id": int(row[1]),
+            "category": row[2],
+            "status": row[3],
+            "attempts": int(row[4]),
+            "error": row[5],
+            "created_at_utc": int(row[6]),
+            "updated_at_utc": int(row[7]),
+            "sent_at_utc": None if row[8] is None else int(row[8]),
+        }
+
+    def notification_is_sent(self, chat_id, message_id, category) -> bool:
+        """True only when the alert for this message/category was sent."""
+        stored = self.get_notification(chat_id, message_id, category)
+        return stored is not None and stored["status"] == "sent"
+
+    def mark_notification_sent(
+        self,
+        chat_id,
+        message_id,
+        category,
+        sent_at_utc: Optional[int] = None,
+    ) -> None:
+        """Persist a successful alert (idempotent per message/category)."""
+        now = int(time.time() if sent_at_utc is None else sent_at_utc)
+        self._conn.execute(
+            _MARK_NOTIFICATION_SENT,
+            (
+                int(chat_id),
+                int(message_id),
+                str(category),
+                now,
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    def mark_notification_failed(
+        self,
+        chat_id,
+        message_id,
+        category,
+        error: str,
+        failed_at_utc: Optional[int] = None,
+    ) -> None:
+        """Persist a failed alert attempt; a previously sent row is preserved."""
+        now = int(time.time() if failed_at_utc is None else failed_at_utc)
+        self._conn.execute(
+            _MARK_NOTIFICATION_FAILED,
+            (
+                int(chat_id),
+                int(message_id),
+                str(category),
+                str(error),
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    # --- periodic digest state ---------------------------------------------
+
+    def get_alert_digest_state(self) -> Optional[dict]:
+        """Return the single digest state row, or ``None`` before activation."""
+        row = self._conn.execute(_SELECT_ALERT_DIGEST_STATE).fetchone()
+        if row is None:
+            return None
+        return {
+            "activated_at_utc": int(row[0]),
+            "next_due_at_utc": int(row[1]),
+            "last_sent_at_utc": None if row[2] is None else int(row[2]),
+            "last_slot_id": row[3],
+            "last_slot_end_utc": None if row[4] is None else int(row[4]),
+            "last_error": row[5],
+            "updated_at_utc": int(row[6]),
+        }
+
+    def ensure_alert_digest_state(
+        self, activated_at_utc: int, next_due_at_utc: int
+    ) -> dict:
+        """Create the digest activation state once; never move the activation."""
+        now = int(activated_at_utc)
+        self._conn.execute(
+            _INSERT_ALERT_DIGEST_STATE, (now, int(next_due_at_utc), now)
+        )
+        self._conn.commit()
+        state = self.get_alert_digest_state()
+        assert state is not None
+        return state
+
+    def update_alert_digest_due(self, next_due_at_utc: int, now_utc: int) -> None:
+        """Compatibility helper from the old interval scheduler."""
+        self._conn.execute(
+            _UPDATE_ALERT_DIGEST_DUE,
+            (int(next_due_at_utc), int(now_utc)),
+        )
+        self._conn.commit()
+
+    def mark_alert_digest_sent(
+        self, next_due_at_utc: int, sent_at_utc: int, now_utc: int
+    ) -> None:
+        """Compatibility helper from the old interval scheduler."""
+        self._conn.execute(
+            _UPDATE_ALERT_DIGEST_SENT,
+            (int(next_due_at_utc), int(sent_at_utc), int(now_utc)),
+        )
+        self._conn.commit()
+
+    def get_alert_digest_slot(self, slot_id: str) -> Optional[dict]:
+        """Return a stored digest slot, or ``None``."""
+        row = self._conn.execute(
+            _SELECT_ALERT_DIGEST_SLOT, (str(slot_id),)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "slot_id": row[0],
+            "slot_end_utc": int(row[1]),
+            "period_start_utc": int(row[2]),
+            "period_end_utc": int(row[3]),
+            "status": row[4],
+            "error": row[5],
+            "sent_at_utc": None if row[6] is None else int(row[6]),
+            "updated_at_utc": int(row[7]),
+        }
+
+    def mark_alert_digest_slot(
+        self,
+        slot_id: str,
+        slot_end_utc: int,
+        period_start_utc: int,
+        period_end_utc: int,
+        *,
+        status: str,
+        next_due_at_utc: int,
+        sent_at_utc: Optional[int],
+        now_utc: int,
+    ) -> None:
+        """Record one consumed slot (``sent`` or ``empty``) atomically."""
+        self._conn.execute(
+            _UPSERT_ALERT_DIGEST_SLOT,
+            (
+                str(slot_id),
+                int(slot_end_utc),
+                int(period_start_utc),
+                int(period_end_utc),
+                str(status),
+                None,
+                None if sent_at_utc is None else int(sent_at_utc),
+                int(now_utc),
+            ),
+        )
+        self._conn.execute(
+            _UPDATE_ALERT_DIGEST_SLOT,
+            (
+                int(next_due_at_utc),
+                str(slot_id),
+                int(slot_end_utc),
+                None if sent_at_utc is None else int(sent_at_utc),
+                int(now_utc),
+            ),
+        )
+        self._conn.commit()
+
+    def mark_alert_digest_error(
+        self,
+        error: str,
+        now_utc: int,
+        *,
+        slot_id: Optional[str] = None,
+        slot_end_utc: Optional[int] = None,
+        period_start_utc: Optional[int] = None,
+        period_end_utc: Optional[int] = None,
+    ) -> None:
+        """Record a failed digest attempt without advancing the schedule."""
+        self._conn.execute(
+            _UPDATE_ALERT_DIGEST_ERROR, (str(error), int(now_utc))
+        )
+        if slot_id is not None:
+            self._conn.execute(
+                _UPSERT_ALERT_DIGEST_SLOT,
+                (
+                    str(slot_id),
+                    int(slot_end_utc or 0),
+                    int(period_start_utc or 0),
+                    int(period_end_utc or 0),
+                    "failed",
+                    str(error),
+                    None,
+                    int(now_utc),
+                ),
+            )
+        self._conn.commit()
+
+    def fetch_alert_digest_pending(
+        self, lower_bound_utc: int, upper_bound_utc=None, categories=None
+    ) -> list:
+        """Return un-sent eligible messages with their source metadata.
+
+        Supports the old two-argument form
+        ``(activated_at_utc, categories)`` for compatibility; the new form is
+        ``(lower_bound_utc, upper_bound_utc, categories)``.
+        """
+        if categories is None:
+            categories = upper_bound_utc
+            upper_bound_utc = 2 ** 63 - 1
+        if upper_bound_utc is None:
+            upper_bound_utc = 2 ** 63 - 1
+        cats = tuple(categories or ())
+        if not cats:
+            return []
+        placeholders = ",".join("?" for _ in cats)
+        sql = _SELECT_ALERT_DIGEST_PENDING.format(
+            placeholders=placeholders
+        )
+        params = [
+            *cats,
+            int(lower_bound_utc),
+            int(upper_bound_utc),
+        ]
+        return [
+            {
+                "chat_id": int(row[0]),
+                "message_id": int(row[1]),
+                "category": row[2],
+                "analyzed_at_utc": int(row[3]),
+                "date_utc": int(row[4]),
+                "text": row[5],
+                "message_url": row[6],
+                "topic_title": row[7],
+                "chat_title": row[8],
+                "chat_username": row[9],
+            }
+            for row in self._conn.execute(sql, params).fetchall()
+        ]
+
+    def mark_alert_digest_items_sent(self, items, sent_at_utc: int) -> None:
+        """Persist delivered message ids so they never join a later digest."""
+        rows = [
+            (int(chat_id), int(message_id), str(category), int(sent_at_utc))
+            for chat_id, message_id, category in items
+        ]
+        if not rows:
+            return
+        self._conn.executemany(_INSERT_ALERT_DIGEST_ITEM, rows)
+        self._conn.commit()
+
+    def alert_digest_item_sent(self, chat_id, message_id) -> bool:
+        """True when this message id was included in a delivered digest part."""
+        row = self._conn.execute(
+            "SELECT 1 FROM alert_digest_item "
+            "WHERE chat_id = ? AND message_id = ?",
+            (int(chat_id), int(message_id)),
+        ).fetchone()
+        return row is not None
+
+    def fetch_alert_message(self, chat_id, message_id) -> Optional[dict]:
+        """Return source text/link/chat metadata for an urgent alert."""
+        row = self._conn.execute(
+            "SELECT date_utc, text, message_url, topic_title, chat_title, "
+            "chat_username FROM messages WHERE chat_id = ? AND message_id = ?",
+            (int(chat_id), int(message_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "date_utc": int(row[0]),
+            "text": row[1],
+            "message_url": row[2],
+            "topic_title": row[3],
+            "chat_title": row[4],
+            "chat_username": row[5],
         }
 
     def count_ai_unprocessed(
