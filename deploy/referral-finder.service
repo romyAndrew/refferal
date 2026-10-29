@@ -1,0 +1,44 @@
+[Unit]
+Description=Telegram Referral Finder
+Documentation=file:/opt/referral-finder/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=referral
+Group=referral
+WorkingDirectory=/opt/referral-finder
+Environment=REFERRAL_FINDER_ENV_FILE=/etc/referral-finder/referral.env
+Environment=TZ=Europe/Moscow
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# RuntimeDirectory provides the lock directory; flock prevents a second process
+# from using the same Telegram session and SQLite database.
+ExecStart=/usr/bin/flock -n /run/referral-finder/app.lock /opt/referral-finder/.venv/bin/python -m referral_finder
+Restart=always
+RestartSec=10
+TimeoutStopSec=180
+RuntimeDirectory=referral-finder
+RuntimeDirectoryMode=0700
+StateDirectory=referral-finder
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+ReadWritePaths=/var/lib/referral-finder
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=referral-finder
+
+[Install]
+WantedBy=multi-user.target

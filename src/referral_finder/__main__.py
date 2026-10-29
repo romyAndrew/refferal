@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import sys
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .app import run_application
 from .classify import ClassifierService
@@ -23,6 +24,8 @@ from .ingest import MessageWriter
 from .logging_setup import setup_logging
 from .storage import MessageStore
 from .telegram_client import TelegramRunner
+
+logger = logging.getLogger(__name__)
 
 
 async def _run(config: Config) -> None:
@@ -39,6 +42,69 @@ async def _run(config: Config) -> None:
     # run_application starts Telegram, then (only after a successful history
     # sync) the AI worker, and shuts both down in a safe order on exit.
     await run_application(config, store=store, runner=runner)
+
+
+def _install_sigterm_handler(callback: Callable[[], None]) -> Callable[[], None]:
+    """Install ``SIGTERM`` on the running event loop.
+
+    Returns a restore callable. Signal handlers are POSIX-only; on Windows or
+    when the running loop does not support them this is a no-op, preserving the
+    previous behavior. The handler only requests cancellation; the existing
+    ``run_application`` cleanup path remains the single shutdown implementation.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return lambda: None
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, callback)
+    except (NotImplementedError, RuntimeError, ValueError):
+        return lambda: None
+
+    def remove() -> None:
+        try:
+            loop.remove_signal_handler(signal.SIGTERM)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    return remove
+
+
+async def _run_with_sigterm(config: Config) -> None:
+    """Run the application and cancel it cleanly on ``SIGTERM``.
+
+    Systemd and other supervisors stop services with ``SIGTERM`` by default.
+    Cancelling the main task lets ``run_application`` run its existing ordered
+    cleanup: stop workers, disconnect Telegram, drain the writer, close SQLite.
+    A cancellation that was not requested through ``SIGTERM`` is re-raised so it
+    is never silently swallowed.
+    """
+    stop_requested = False
+    task = asyncio.current_task()
+    if task is None:  # pragma: no cover - always true inside asyncio.run
+        await _run(config)
+        return
+
+    def request_stop() -> None:
+        nonlocal stop_requested
+        if stop_requested:
+            # Do not cancel cleanup repeatedly if the supervisor sends SIGTERM
+            # more than once; systemd escalates to SIGKILL after TimeoutStopSec.
+            return
+        stop_requested = True
+        logger.info("SIGTERM received; shutting down.")
+        task.cancel()
+
+    remove_handler = _install_sigterm_handler(request_stop)
+    try:
+        await _run(config)
+    except asyncio.CancelledError:
+        if not stop_requested:
+            raise
+        logger.info("SIGTERM shutdown completed.")
+    finally:
+        remove_handler()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -68,7 +134,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     try:
-        asyncio.run(_run(config))
+        asyncio.run(_run_with_sigterm(config))
     except KeyboardInterrupt:
         logger.info("Interrupted by user; shutting down.")
     except ConfigError as exc:

@@ -3,6 +3,8 @@
 secrets/
 *.session
 *.session-journal
+*.session-wal
+*.session-shm
 
 # Real chat list (must never be committed). The example file is not matched
 # by any rule and therefore stays tracked.
@@ -11,7 +13,13 @@ config/chats.txt
 # --- Local data ----------------------------------------------------------
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 /data/
+/backups/
+backups/
+*.backup
+restored-*.db
 
 # --- Virtual environments ------------------------------------------------
 .venv/
