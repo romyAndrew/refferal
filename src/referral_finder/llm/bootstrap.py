@@ -100,6 +100,7 @@ class BootstrapSteadyWorker:
             criteria=criteria,
             catalog=catalog,
             clock=clock,
+            notification_pending=self._notifier is not None,
         )
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
@@ -169,6 +170,7 @@ class BootstrapSteadyWorker:
             self.snapshot()
         if not self._bootstrap_enabled:
             self._bootstrap_done = True
+        await self._resume_pending_notifications()
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="ai-bootstrap-worker")
 
@@ -300,6 +302,20 @@ class BootstrapSteadyWorker:
             raise
         except Exception:
             logger.exception("AI worker alert retry failed")
+
+    async def _resume_pending_notifications(self) -> None:
+        """Deliver pending markers left by a process that stopped before send."""
+        if self._notifier is None:
+            return
+        resume = getattr(self._notifier, "resume_pending", None)
+        if not callable(resume):
+            return
+        try:
+            await resume()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AI worker pending-alert resume failed")
 
     def _steady_batch(self) -> List[PendingRow]:
         for chunk in self._store.iter_ai_unprocessed(

@@ -497,6 +497,84 @@ class AlertNotifier:
             logger.info("Retried and delivered %d alert notification(s).", sent)
         return sent
 
+    async def resume_pending(self, *, limit: int = 25) -> int:
+        """Deliver durable pending markers left by an interrupted process.
+
+        Only rows explicitly created together with a successful AI result are
+        considered. Existing ``sent``/``failed`` rows are never changed here.
+        """
+        try:
+            rows = self._store.list_pending_notifications(limit)
+        except Exception:
+            logger.exception("Failed to read pending alert markers")
+            return 0
+
+        sent = 0
+        for row in rows:
+            chat_id = int(row["chat_id"])
+            message_id = int(row["message_id"])
+            try:
+                stored = self._store.get_notification(
+                    chat_id, message_id, REFERRAL_REQUEST
+                )
+            except Exception:
+                logger.exception("Failed to read alert notification state")
+                continue
+            if stored is None or stored["status"] != "pending":
+                continue
+            if int(stored.get("attempts", 0)) >= self._max_attempts:
+                continue
+            try:
+                metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
+            except Exception:
+                logger.exception("Failed to read alert message metadata")
+                metadata = {}
+            if await self._send_and_record(chat_id, message_id, metadata):
+                sent += 1
+        if sent:
+            logger.info("Resumed and delivered %d pending alert(s).", sent)
+        return sent
+
+    async def recover_missing(
+        self,
+        *,
+        limit: int = 25,
+        chat_ids=None,
+        message_ids=None,
+    ) -> int:
+        """Send alerts for saved referral results that have no notification row.
+
+        This is the explicit historical recovery path: it reads existing
+        ``message_ai_analysis`` rows and never calls the LLM provider. Existing
+        notification rows of any status are left untouched.
+        """
+        try:
+            rows = self._store.list_missing_referral_notifications(
+                limit, chat_ids=chat_ids, message_ids=message_ids
+            )
+        except Exception:
+            logger.exception("Failed to read missing alert candidates")
+            return 0
+
+        sent = 0
+        for row in rows:
+            chat_id = int(row["chat_id"])
+            message_id = int(row["message_id"])
+            try:
+                if self._store.get_notification(
+                    chat_id, message_id, REFERRAL_REQUEST
+                ) is not None:
+                    continue
+                metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
+            except Exception:
+                logger.exception("Failed to read missing alert metadata")
+                continue
+            if await self._send_and_record(chat_id, message_id, metadata):
+                sent += 1
+        if sent:
+            logger.info("Recovered and delivered %d missing alert(s).", sent)
+        return sent
+
 
 def alert_client_from_config(config, *, transport=None) -> Optional[AlertBotClient]:
     """Return a client only when alerts are explicitly enabled.

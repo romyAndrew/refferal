@@ -279,6 +279,42 @@ ORDER BY updated_at_utc, chat_id, message_id
 LIMIT ?
 """
 
+_SELECT_PENDING_NOTIFICATIONS = """
+SELECT chat_id, message_id, category, attempts, updated_at_utc
+FROM message_notifications
+WHERE status = 'pending'
+  AND category = 'referral_request'
+ORDER BY updated_at_utc, chat_id, message_id
+LIMIT ?
+"""
+
+_SELECT_MISSING_REFERRAL_NOTIFICATIONS = """
+SELECT a.chat_id, a.message_id
+FROM message_ai_analysis a
+WHERE a.status = 'ok'
+  AND a.category = 'referral_request'
+  AND a.relevant = 1
+  AND NOT EXISTS (
+      SELECT 1 FROM message_notifications n
+      WHERE n.chat_id = a.chat_id
+        AND n.message_id = a.message_id
+        AND n.category = a.category
+  )
+{extra_filter}
+GROUP BY a.chat_id, a.message_id
+ORDER BY MIN(a.analyzed_at_utc), a.chat_id, a.message_id
+LIMIT ?
+"""
+
+_MARK_NOTIFICATION_PENDING = """
+INSERT INTO message_notifications (
+    chat_id, message_id, category, status, attempts, error,
+    created_at_utc, updated_at_utc, sent_at_utc
+)
+VALUES (?, ?, ?, 'pending', 0, NULL, ?, ?, NULL)
+ON CONFLICT(chat_id, message_id, category) DO NOTHING
+"""
+
 _MARK_NOTIFICATION_SENT = """
 INSERT INTO message_notifications (
     chat_id, message_id, category, status, attempts, error,
@@ -1173,21 +1209,41 @@ class MessageStore:
         self._conn.commit()
         return int(self._conn.total_changes - before)
 
-    def upsert_ai_analysis(self, rows) -> int:
+    def upsert_ai_analysis(self, rows, *, pending_notification=None) -> int:
         """Record analysis attempts and outcomes; keep a success idempotent.
 
         Each row has the same shape as :meth:`save_ai_analysis`. On conflict the
         row is updated and its ``attempts`` counter is incremented, **unless** an
         existing row is already successful (``status='ok'``), which is never
         overwritten. Returns the number of inserted or updated rows.
+
+        ``pending_notification`` is an optional
+        ``(chat_id, message_id, category, created_at_utc)`` tuple. It is inserted
+        in the same transaction as the AI row, so a crash cannot leave a saved
+        ``referral_request`` without a durable pending-notification marker. An
+        existing ``sent``/``failed``/``pending`` notification row is never
+        overwritten.
         """
         rows = list(rows)
         if not rows:
             return 0
         before = self._conn.total_changes
         self._conn.executemany(_AI_UPSERT, rows)
+        ai_changes = int(self._conn.total_changes - before)
+        if pending_notification is not None:
+            chat_id, message_id, category, created_at_utc = pending_notification
+            self._conn.execute(
+                _MARK_NOTIFICATION_PENDING,
+                (
+                    int(chat_id),
+                    int(message_id),
+                    str(category),
+                    int(created_at_utc),
+                    int(created_at_utc),
+                ),
+            )
         self._conn.commit()
-        return int(self._conn.total_changes - before)
+        return ai_changes
 
     def get_ai_analysis(
         self, chat_id, message_id, provider, model, prompt_version
@@ -1552,6 +1608,74 @@ class MessageStore:
                 _SELECT_FAILED_NOTIFICATIONS,
                 (int(max_attempts), int(updated_before_utc), int(limit)),
             ).fetchall()
+        ]
+
+    def mark_notification_pending(
+        self, chat_id, message_id, category, created_at_utc: int
+    ) -> None:
+        """Create a durable pending marker without touching an existing row."""
+        self._conn.execute(
+            _MARK_NOTIFICATION_PENDING,
+            (
+                int(chat_id),
+                int(message_id),
+                str(category),
+                int(created_at_utc),
+                int(created_at_utc),
+            ),
+        )
+        self._conn.commit()
+
+    def list_pending_notifications(self, limit: int = 25) -> list:
+        """Return durable alert markers created but not yet sent."""
+        return [
+            {
+                "chat_id": int(row[0]),
+                "message_id": int(row[1]),
+                "category": row[2],
+                "attempts": int(row[3]),
+                "updated_at_utc": int(row[4]),
+            }
+            for row in self._conn.execute(
+                _SELECT_PENDING_NOTIFICATIONS, (int(limit),)
+            ).fetchall()
+        ]
+
+    def list_missing_referral_notifications(
+        self,
+        limit: int = 25,
+        *,
+        chat_ids=None,
+        message_ids=None,
+    ) -> list:
+        """Return saved ``referral_request`` results with no notification row.
+
+        Any existing notification row (including ``sent`` or ``failed``) excludes
+        the message. This query never calls the provider and never modifies rows.
+        """
+        filters = []
+        params = []
+        if chat_ids is not None:
+            ids = [int(chat_id) for chat_id in chat_ids]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            filters.append(f"AND a.chat_id IN ({placeholders})")
+            params.extend(ids)
+        if message_ids is not None:
+            ids = [int(message_id) for message_id in message_ids]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            filters.append(f"AND a.message_id IN ({placeholders})")
+            params.extend(ids)
+        sql = _SELECT_MISSING_REFERRAL_NOTIFICATIONS.format(
+            extra_filter="\n  ".join(filters)
+        )
+        params.append(int(limit))
+        return [
+            {"chat_id": int(row[0]), "message_id": int(row[1])}
+            for row in self._conn.execute(sql, params).fetchall()
         ]
 
     def mark_notification_sent(

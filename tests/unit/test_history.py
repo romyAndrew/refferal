@@ -5,12 +5,20 @@ real :class:`MessageWriter`. No network access and no real Telegram account are
 used.
 """
 
+import asyncio
 import sqlite3
 from datetime import datetime, timezone
 
+import pytest
+
+from referral_finder.classifier import JOB_INTEREST, REFERRAL_REQUEST
 from referral_finder.config import Config
 from referral_finder.history import sync_history
 from referral_finder.ingest import MessageWriter
+from referral_finder.llm import AnalysisResult, BootstrapSteadyWorker
+from referral_finder.llm.prompt import PROMPT_HASH, PROMPT_VERSION
+from referral_finder.llm.schema import ai_analysis_row
+from referral_finder.llm.versioning import effective_analysis_version
 from referral_finder.models import IncomingMessage
 from referral_finder.storage import MessageStore
 from referral_finder.telegram_client import TelegramRunner, handle_new_message
@@ -105,6 +113,51 @@ class FailingWriteStore:
         raise sqlite3.OperationalError("disk I/O error")
 
 
+class RecordingWriter:
+    """Delegate to the real writer while recording submitted batches."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.batches = []
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def submit_batch(self, messages):
+        messages = list(messages)
+        self.batches.append(messages)
+        await self._inner.submit_batch(messages)
+
+
+class CycleWait:
+    async def __call__(self):
+        await asyncio.sleep(0)
+
+
+class RecordingProvider:
+    provider_name = "record"
+    model = "record-model"
+    prompt_version = PROMPT_VERSION
+    prompt_hash = PROMPT_HASH
+
+    def __init__(self):
+        self.calls = []
+
+    async def analyze(self, request):
+        self.calls.append(request.text)
+        return AnalysisResult(JOB_INTEREST, True, 0.9, "ok")
+
+
+async def wait_until(predicate, timeout=2.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("condition was not met before the timeout")
+
+
 def make_config(tmp_path, chats=(str(CHAT),)) -> Config:
     return Config(
         api_id=123456,
@@ -183,11 +236,252 @@ async def test_subsequent_sync_saves_everything_after_checkpoint(tmp_path):
     await writer.stop()
 
     assert result[0].initial is False
-    assert result[0].examined == 3  # 31, 32, 33
-    assert result[0].stored == 3
+    # 31..33 come from the checkpoint scan; the recent overlap also fills the
+    # pre-checkpoint holes 28..30.
+    assert store.fetch(CHAT, 28) is not None
+    assert store.fetch(CHAT, 29) is not None
+    assert store.fetch(CHAT, 30) is not None
+    assert result[0].stored == 6
     assert store.get_checkpoint(CHAT) == 33
-    assert store.fetch(CHAT, 28) is None  # not refetched (<= checkpoint)
     assert store.fetch(CHAT, 31) is not None
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "count,expected_batches",
+    [
+        (50, [50]),
+        (200, [200]),
+        (450, [200, 200, 50]),
+    ],
+)
+async def test_missed_history_is_recovered_in_bounded_pages(
+    tmp_path, count, expected_batches
+):
+    store = MessageStore(tmp_path / "messages.db")
+    store.set_checkpoint(CHAT, 0, 1)
+    real_writer = MessageWriter(store)
+    writer = RecordingWriter(real_writer)
+    await writer.start()
+
+    history = [FakeMessage(message_id=i) for i in range(1, count + 1)]
+    client = FakeHistoryClient({CHAT: history})
+    result = await sync_history(client, [CHAT], store, writer, clock=lambda: 1.0)
+
+    assert result[0].ok
+    assert result[0].stored == count
+    assert [len(batch) for batch in writer.batches] == expected_batches
+    assert store.count() == count
+    assert store.get_checkpoint(CHAT) == count
+
+    # A restart after a successful recovery must not duplicate or re-submit
+    # already stored messages through the pipeline.
+    second = await sync_history(client, [CHAT], store, writer, clock=lambda: 2.0)
+    await writer.stop()
+
+    assert second[0].ok
+    assert second[0].stored == 0
+    assert store.count() == count
+    assert [len(batch) for batch in writer.batches] == expected_batches
+    store.close()
+
+
+async def test_failure_mid_page_resumes_from_last_complete_page(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.set_checkpoint(CHAT, 0, 1)
+    writer = RecordingWriter(MessageWriter(store))
+    await writer.start()
+
+    history = [FakeMessage(message_id=i) for i in range(1, 451)]
+    client = FakeHistoryClient(
+        {CHAT: history}, error=RuntimeError("network down"), error_at_index=250
+    )
+    first = await sync_history(
+        client, [CHAT], store, writer, page_size=200, clock=lambda: 1.0
+    )
+
+    assert first[0].error == "RuntimeError"
+    assert store.get_checkpoint(CHAT) == 200
+    assert [len(batch) for batch in writer.batches] == [200]
+    assert store.fetch(CHAT, 200) is not None
+    assert store.fetch(CHAT, 201) is None
+
+    client._error = None
+    second = await sync_history(
+        client, [CHAT], store, writer, page_size=200, clock=lambda: 2.0
+    )
+    await writer.stop()
+
+    assert second[0].ok
+    assert store.get_checkpoint(CHAT) == 450
+    assert store.count() == 450
+    assert store.fetch(CHAT, 201) is not None
+    assert store.fetch(CHAT, 450) is not None
+    store.close()
+
+
+async def test_overlap_scan_fills_holes_below_checkpoint(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.save(make_message(message_id=10, text="existing 10"))
+    store.save(make_message(message_id=12, text="existing 12"))
+    store.set_checkpoint(CHAT, 12, 1)
+    writer = RecordingWriter(MessageWriter(store))
+    await writer.start()
+
+    client = FakeHistoryClient(
+        {
+            CHAT: [
+                FakeMessage(message_id=10),
+                FakeMessage(message_id=11),
+                FakeMessage(message_id=12),
+            ]
+        }
+    )
+    result = await sync_history(client, [CHAT], store, writer, clock=lambda: 1.0)
+    await writer.stop()
+
+    assert result[0].ok
+    assert store.get_checkpoint(CHAT) == 12
+    assert store.fetch(CHAT, 11) is not None
+    assert store.count() == 3
+    # Only the missing pre-checkpoint message is submitted to the pipeline.
+    assert [[m.message_id for m in batch] for batch in writer.batches] == [[11]]
+    store.close()
+
+
+async def test_live_message_during_recovery_is_saved_without_duplicate(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.set_checkpoint(CHAT, 50, 1)
+    writer = MessageWriter(store)
+    await writer.start()
+
+    class LiveDuringRecoveryClient(FakeHistoryClient):
+        def __init__(self, histories, live_message):
+            super().__init__(histories)
+            self._live_message = live_message
+            self._live_delivered = False
+
+        async def _generate(self, seq):
+            for message in seq:
+                yield message
+                if not self._live_delivered:
+                    self._live_delivered = True
+                    await handle_new_message(
+                        self._live_message, writer=writer
+                    )
+
+    live = FakeMessage(message_id=60, text="live during recovery")
+    client = LiveDuringRecoveryClient(
+        {CHAT: [FakeMessage(message_id=i) for i in range(51, 61)]}, live
+    )
+    result = await sync_history(client, [CHAT], store, writer, clock=lambda: 1.0)
+
+    assert result[0].ok
+    assert store.count() == 10
+    assert store.fetch(CHAT, 60) is not None
+    assert store.get_checkpoint(CHAT) == 60
+
+    second = await sync_history(client, [CHAT], store, writer, clock=lambda: 2.0)
+    await writer.stop()
+
+    assert second[0].stored == 0
+    assert store.count() == 10
+    store.close()
+
+
+async def test_overlap_scan_does_not_touch_delivered_notification(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.save(
+        make_message(message_id=20, text="need referral")
+    )
+    version = effective_analysis_version(PROMPT_VERSION, "")
+    store.upsert_ai_analysis(
+        [
+            ai_analysis_row(
+                CHAT,
+                20,
+                AnalysisResult(REFERRAL_REQUEST, True, 0.9, "ok"),
+                provider="record",
+                model="record-model",
+                prompt_version=version,
+                prompt_hash=PROMPT_HASH,
+                analyzed_at_utc=1,
+            )
+        ]
+    )
+    store.mark_notification_sent(
+        CHAT, 20, REFERRAL_REQUEST, sent_at_utc=2
+    )
+    store.set_checkpoint(CHAT, 20, 1)
+    writer = RecordingWriter(MessageWriter(store))
+    await writer.start()
+
+    client = FakeHistoryClient({CHAT: [FakeMessage(message_id=20)]})
+    await sync_history(client, [CHAT], store, writer, clock=lambda: 3.0)
+    await writer.stop()
+
+    notification = store.get_notification(CHAT, 20, REFERRAL_REQUEST)
+    assert notification["status"] == "sent"
+    assert notification["attempts"] == 1
+    assert notification["sent_at_utc"] == 2
+    assert writer.batches == []
+    store.close()
+
+
+async def test_recovered_new_message_enters_steady_ai_only_once(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.save(
+        make_message(message_id=10, text="referral старое сообщение")
+    )
+    store.set_checkpoint(CHAT, 10, 1)
+    store.initialize_steady_boundary([CHAT], clock=lambda: 1.0)
+    version = effective_analysis_version(PROMPT_VERSION, "")
+    store.upsert_ai_analysis(
+        [
+            ai_analysis_row(
+                CHAT,
+                10,
+                AnalysisResult(JOB_INTEREST, True, 0.9, "already analysed"),
+                provider="record",
+                model="record-model",
+                prompt_version=version,
+                prompt_hash=PROMPT_HASH,
+                analyzed_at_utc=1,
+            )
+        ]
+    )
+
+    writer = MessageWriter(store)
+    await writer.start()
+    client = FakeHistoryClient(
+        {
+            CHAT: [
+                FakeMessage(message_id=10, text="referral старое сообщение"),
+                FakeMessage(message_id=11, text="referral новое сообщение"),
+            ]
+        }
+    )
+    await sync_history(client, [CHAT], store, writer, clock=lambda: 2.0)
+    await writer.stop()
+
+    provider = RecordingProvider()
+    worker = BootstrapSteadyWorker(
+        store,
+        provider,
+        [CHAT],
+        enabled=True,
+        bootstrap_enabled=False,
+        wait=CycleWait(),
+        clock=lambda: 3,
+    )
+    await worker.start()
+    try:
+        await wait_until(lambda: worker.steady_processed >= 1)
+    finally:
+        await worker.stop()
+
+    assert provider.calls == ["referral новое сообщение"]
+    assert store.fetch(CHAT, 11) is not None
     store.close()
 
 
@@ -244,6 +538,30 @@ async def test_fetch_error_does_not_advance_checkpoint(tmp_path):
     assert result[0].error == "RuntimeError"
     assert result[0].checkpoint_after == 30
     assert store.get_checkpoint(CHAT) == 30
+    store.close()
+
+
+async def test_fetch_error_then_restart_recovers_all_messages(tmp_path):
+    store = MessageStore(tmp_path / "messages.db")
+    store.set_checkpoint(CHAT, 0, 1)
+    writer = MessageWriter(store)
+    await writer.start()
+
+    history = [FakeMessage(message_id=i) for i in range(1, 51)]
+    client = FakeHistoryClient({CHAT: history}, error=RuntimeError("network down"))
+    first = await sync_history(client, [CHAT], store, writer, clock=lambda: 1.0)
+
+    assert first[0].error == "RuntimeError"
+    assert store.get_checkpoint(CHAT) == 0
+    assert store.count() == 0
+
+    client._error = None
+    second = await sync_history(client, [CHAT], store, writer, clock=lambda: 2.0)
+    await writer.stop()
+
+    assert second[0].ok
+    assert store.get_checkpoint(CHAT) == 50
+    assert store.count() == 50
     store.close()
 
 

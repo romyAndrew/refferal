@@ -129,11 +129,14 @@ gaps through the same single-writer pipeline. Deduplication by
   `200` messages. This finds small gaps (for example a stored id 28 with 26 and
   27 missing) without importing the whole archive, and is why `MAX(message_id)`
   is *not* used as a checkpoint.
-- **Later scans** read everything after the stored checkpoint, paginated, so a
-  long offline period is not silently truncated.
+- **Later scans** read everything after the stored checkpoint in pages of up to
+  `200`, so a long offline period is not silently truncated. After that scan the
+  most recent `200` messages are re-examined to fill small holes below the
+  checkpoint; only messages not already in SQLite go through the pipeline.
 - The checkpoint is stored **per chat** in the `chat_sync_state` table of the
   same SQLite database (created on existing databases too, without data loss)
-  and is advanced only after a page has been fully persisted.
+  and is advanced only after a page has been fully persisted. The overlap scan
+  never moves the checkpoint backwards.
 - Pages are written as a single batched transaction; on any fetch or write
   error the checkpoint stays at the last fully processed page, so no message is
   skipped. Errors are logged (chat id and range/counts only, never text).
@@ -253,12 +256,29 @@ When AI is enabled, startup proceeds in this order:
 ### Telegram alerts and digests
 
 Urgent `referral_request` alerts are sent only for successful AI analyses, and
-only when `ALERTS_ENABLED=true`. A failed Bot API call is recorded as `failed`
-with a safe root cause (HTTP status plus Telegram's description, or the
-connection error type); the row is never deleted and never marked `sent`
-without a confirmed Bot API success. Failed alerts are retried on later worker
-cycles up to three attempts with a one-minute rate limit. The token and message
-text are never logged.
+only when `ALERTS_ENABLED=true`. This includes the fixed bootstrap snapshot of a
+new chat (up to `LLM_BOOTSTRAP_LIMIT` historical messages), using the same
+notifier and format as live messages. A failed Bot API call is recorded as
+`failed` with a safe root cause (HTTP status plus Telegram's description, or the
+connection error type); the row is never deleted and never marked `sent` without
+a confirmed Bot API success. Failed alerts are retried on later worker cycles up
+to three attempts with a one-minute rate limit. The token and message text are
+never logged.
+
+When an AI result is saved with alerts enabled, a durable `pending` notification
+marker is written in the same SQLite transaction. If the process stops before
+sending, the next worker start resumes only those pending markers; no LLM call is
+repeated. Legacy results that predate this marker can be recovered explicitly,
+without calling the LLM:
+
+```
+.\.venv\Scripts\python -m referral_finder.llm.recover_alerts --db <existing.db> --chat-id <ID>
+```
+
+Add `--live` to send. Without `--live` the command only reports the number of
+candidates. Live recovery requires `--chat-id`, `--message-id` or the explicit
+`--all-chats` scope, so the whole database is never swept by accident. Existing
+`sent`, `failed` and `pending` rows are never overwritten or reset.
 
 Digests use the fixed Moscow-time slots 15:00 and 23:00. If a slot failed, the
 next cycle retries that exact slot before selecting a newer one. A successful

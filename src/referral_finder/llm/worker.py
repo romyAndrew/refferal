@@ -77,7 +77,12 @@ class AiWorker:
         self._notifier = notifier
         self._wait = wait or self._default_wait
         self._service = MessageAnalysisService(
-            store, provider, enabled=enabled, criteria=criteria, catalog=catalog
+            store,
+            provider,
+            enabled=enabled,
+            criteria=criteria,
+            catalog=catalog,
+            notification_pending=self._notifier is not None,
         )
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
@@ -112,6 +117,7 @@ class AiWorker:
             return
         if self._task is not None and not self._task.done():
             return
+        await self._resume_pending_notifications()
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="ai-worker")
 
@@ -197,6 +203,20 @@ class AiWorker:
             raise
         except Exception:
             logger.exception("AI worker alert retry failed")
+
+    async def _resume_pending_notifications(self) -> None:
+        """Deliver pending markers left by a process that stopped before send."""
+        if self._notifier is None:
+            return
+        resume = getattr(self._notifier, "resume_pending", None)
+        if not callable(resume):
+            return
+        try:
+            await resume()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AI worker pending-alert resume failed")
 
     def _next_batch(self) -> List[PendingRow]:
         """Return one bounded, materialised batch of pending messages.

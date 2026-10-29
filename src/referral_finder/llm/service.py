@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
+from ..classifier import REFERRAL_REQUEST
 from ..prefilter import PrefilterResult, effective_prefilter_version, prefilter
 from ..scrubbing import scrub
 from ..storage import MessageStore
@@ -92,6 +93,7 @@ class MessageAnalysisService:
         criteria: str = "",
         clock: Optional[Callable[[], int]] = None,
         catalog=None,
+        notification_pending: bool = False,
     ):
         self._store = store
         self._provider = provider
@@ -99,6 +101,7 @@ class MessageAnalysisService:
         self._criteria = criteria
         self._clock = clock or (lambda: int(time.time()))
         self._catalog = catalog
+        self._notification_pending = bool(notification_pending)
 
     async def analyze(
         self,
@@ -268,16 +271,29 @@ class MessageAnalysisService:
         prefilter_rules: Tuple[str, ...],
         scrub_rules: Tuple[str, ...],
     ) -> AnalysisOutcome:
+        now = int(self._clock())
         row = ai_analysis_row(
             chat_id,
             message_id,
             result,
-            analyzed_at_utc=self._clock(),
+            analyzed_at_utc=now,
             status=STATUS_OK,
             **self._provider_meta(),
         )
+        pending = None
+        if (
+            self._notification_pending
+            and result.category == REFERRAL_REQUEST
+            and result.relevant is True
+        ):
+            pending = (chat_id, message_id, REFERRAL_REQUEST, now)
         try:
-            inserted = self._store.upsert_ai_analysis([row])
+            if pending is None:
+                inserted = self._store.upsert_ai_analysis([row])
+            else:
+                inserted = self._store.upsert_ai_analysis(
+                    [row], pending_notification=pending
+                )
         except Exception:
             # Never log the text or the local ids here.
             logger.exception("Failed to store AI analysis result")

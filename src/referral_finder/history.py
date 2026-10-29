@@ -16,8 +16,11 @@ Design constraints:
   gaps (e.g. a stored id 28 with 26 and 27 missing) without importing the whole
   archive. This is why ``MAX(message_id)`` from the ``messages`` table is *not*
   used as a checkpoint: it would hide exactly those gaps.
-* Later scans read everything after the stored checkpoint (paginated), so a long
-  offline period is not silently truncated.
+* Later scans read everything after the stored checkpoint in bounded pages
+  (default 200), so a long offline period is not silently truncated. After that
+  scan the most recent ``overlap_limit`` messages are re-examined to fill small
+  holes *below* the checkpoint that ``MAX(message_id)`` cannot reveal; only
+  missing rows are sent through the pipeline.
 * The per-chat checkpoint lives in ``chat_sync_state`` and is advanced only
   after each page has been fully processed and flushed to SQLite. On any error
   the checkpoint is left at the last fully processed page, so no unprocessed
@@ -43,7 +46,10 @@ logger = logging.getLogger(__name__)
 # Bounded size of the very first scan for a chat that has no checkpoint yet.
 DEFAULT_INITIAL_HISTORY_LIMIT = 200
 # How many messages are examined/stored between checkpoint commits.
-DEFAULT_HISTORY_PAGE_SIZE = 100
+DEFAULT_HISTORY_PAGE_SIZE = 200
+# Recent messages re-examined on every restart even when a checkpoint exists.
+# This closes small holes below the checkpoint that MAX(message_id) cannot see.
+DEFAULT_OVERLAP_LIMIT = 200
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,7 @@ async def sync_history(
     *,
     initial_limit: int = DEFAULT_INITIAL_HISTORY_LIMIT,
     page_size: int = DEFAULT_HISTORY_PAGE_SIZE,
+    overlap_limit: int = DEFAULT_OVERLAP_LIMIT,
     clock: Callable[[], float] = time.time,
     entities_by_chat_id=None,
     topic_resolver=None,
@@ -97,6 +104,7 @@ async def sync_history(
                 writer,
                 initial_limit=initial_limit,
                 page_size=page_size,
+                overlap_limit=overlap_limit,
                 clock=clock,
                 entities_by_chat_id=entities_by_chat_id,
                 topic_resolver=topic_resolver,
@@ -113,6 +121,7 @@ async def _sync_one_chat(
     *,
     initial_limit: int,
     page_size: int,
+    overlap_limit: int,
     clock: Callable[[], float],
     entities_by_chat_id=None,
     topic_resolver=None,
@@ -127,18 +136,20 @@ async def _sync_one_chat(
     committed = checkpoint_before
     error: Optional[str] = None
 
-    try:
-        if initial:
-            messages = _iter_initial(client, chat_id, initial_limit)
-        else:
-            messages = client.iter_messages(chat_id, min_id=checkpoint_before, reverse=True)
-
+    async def consume(messages, *, advance_checkpoint: bool) -> bool:
+        """Persist pages oldest-first; return False when the sync must stop."""
+        nonlocal examined, submitted, skipped, committed, error
         async for page in _chunks(messages, page_size):
             page_max = max(int(message.id) for message in page)
 
             batch = []
             for message in page:
                 examined += 1
+                if _already_stored(store, chat_id, message.id):
+                    # Live delivery or a previous page may have won the race.
+                    # It is already durable; do not run it through the pipeline
+                    # again just to advance over it.
+                    continue
                 if getattr(message, "out", False):
                     skipped += 1
                     continue
@@ -166,10 +177,39 @@ async def _sync_one_chat(
             if writer.errors > errors_before:
                 error = "persistence errors during history sync"
                 logger.error("History sync aborted before checkpoint advance")
-                break
+                return False
 
-            store.set_checkpoint(chat_id, page_max, int(clock()))
-            committed = page_max
+            if advance_checkpoint:
+                store.set_checkpoint(chat_id, page_max, int(clock()))
+                committed = page_max
+        return True
+
+    try:
+        if initial:
+            # First scan is deliberately bounded to the most recent messages.
+            await consume(
+                _iter_initial(client, chat_id, initial_limit),
+                advance_checkpoint=True,
+            )
+        else:
+            # Telethon's documented reverse/min_id form returns messages strictly
+            # newer than the checkpoint, oldest first. Keep reading pages until
+            # the current state; each page is committed before the next one.
+            main_ok = await consume(
+                client.iter_messages(
+                    chat_id, min_id=checkpoint_before, reverse=True
+                ),
+                advance_checkpoint=True,
+            )
+            if main_ok:
+                # MAX(message_id) is not proof that the stored history is
+                # complete. Re-read the recent window and persist only holes
+                # below the current checkpoint. This never moves the checkpoint
+                # backwards and duplicate live/delayed deliveries are harmless.
+                await consume(
+                    _iter_initial(client, chat_id, overlap_limit),
+                    advance_checkpoint=False,
+                )
     except Exception as exc:  # noqa: BLE001 - record, never crash the app
         error = type(exc).__name__
         logger.exception("History sync failed")
@@ -196,6 +236,14 @@ async def _sync_one_chat(
         error or "ok",
     )
     return result
+
+
+def _already_stored(store, chat_id: int, message_id: int) -> bool:
+    """Best-effort durable-state check used to avoid repeated pipeline work."""
+    fetch = getattr(store, "fetch", None)
+    if not callable(fetch):
+        return False
+    return fetch(chat_id, int(message_id)) is not None
 
 
 async def _iter_initial(client, chat_id: int, limit: int) -> AsyncIterator:
