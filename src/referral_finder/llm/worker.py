@@ -166,6 +166,7 @@ class AiWorker:
                     logger.exception("AI worker failed to analyze a message")
                 self.processed += 1
 
+            await self._retry_notifications()
             await self._wait_once()
 
     async def _notify(self, chat_id, message_id, outcome) -> None:
@@ -182,6 +183,20 @@ class AiWorker:
             # AlertNotifier already contains normal Bot API failures. This is a
             # last-resort guard so an alert bug can never stop analysis.
             logger.exception("AI worker alert notification failed")
+
+    async def _retry_notifications(self) -> None:
+        """Retry durable failed alerts; never affects analysis."""
+        if self._notifier is None:
+            return
+        retry = getattr(self._notifier, "retry_failed", None)
+        if not callable(retry):
+            return
+        try:
+            await retry()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AI worker alert retry failed")
 
     def _next_batch(self) -> List[PendingRow]:
         """Return one bounded, materialised batch of pending messages.

@@ -9,6 +9,8 @@ import importlib.util
 import json
 import logging
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from referral_finder.llm.notifications import (
     BotApiResponse,
     NotificationConfigError,
     NotificationError,
+    UrllibBotApiTransport,
     alert_client_from_config,
     chat_link_from_metadata,
     format_referral_request_alert,
@@ -137,6 +140,72 @@ def test_transport_errors_do_not_expose_token():
 
     assert TOKEN not in str(excinfo.value)
     assert TOKEN not in repr(excinfo.value)
+
+
+def test_http_error_keeps_status_and_safe_telegram_description():
+    class ErrorTransport:
+        def request(self, method, token, payload, timeout):
+            body = json.dumps(
+                {
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: chat not found",
+                }
+            ).encode("utf-8")
+            return BotApiResponse(400, body)
+
+    client = AlertBotClient(TOKEN, 42, transport=ErrorTransport())
+
+    with pytest.raises(NotificationError) as excinfo:
+        client.send_test_message()
+
+    message = str(excinfo.value)
+    assert "HTTP 400" in message
+    assert "chat not found" in message
+    assert TOKEN not in message
+
+
+def test_telegram_ok_false_response_keeps_error_code_and_description():
+    class RejectedTransport:
+        def request(self, method, token, payload, timeout):
+            body = json.dumps(
+                {
+                    "ok": False,
+                    "error_code": 403,
+                    "description": "Forbidden: bot was blocked by the user",
+                }
+            ).encode("utf-8")
+            return BotApiResponse(200, body)
+
+    client = AlertBotClient(TOKEN, 42, transport=RejectedTransport())
+
+    with pytest.raises(NotificationError) as excinfo:
+        client.send_test_message()
+
+    message = str(excinfo.value)
+    assert "error_code=403" in message
+    assert "bot was blocked" in message
+    assert TOKEN not in message
+
+
+def test_connection_error_reports_type_without_token(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise urllib.error.URLError(
+            ConnectionRefusedError(f"could not connect using {TOKEN}")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    client = AlertBotClient(
+        TOKEN, 42, transport=UrllibBotApiTransport()
+    )
+
+    with pytest.raises(NotificationError) as excinfo:
+        client.send_test_message()
+
+    message = str(excinfo.value)
+    assert "URLError" in message
+    assert "ConnectionRefusedError" in message
+    assert TOKEN not in message
 
 
 def test_disabled_alerts_do_not_create_a_client():

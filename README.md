@@ -250,6 +250,26 @@ When AI is enabled, startup proceeds in this order:
    startup. An exhausted daily budget stops the current phase and leaves the
    queue for the next UTC day.
 
+### Telegram alerts and digests
+
+Urgent `referral_request` alerts are sent only for successful AI analyses, and
+only when `ALERTS_ENABLED=true`. A failed Bot API call is recorded as `failed`
+with a safe root cause (HTTP status plus Telegram's description, or the
+connection error type); the row is never deleted and never marked `sent`
+without a confirmed Bot API success. Failed alerts are retried on later worker
+cycles up to three attempts with a one-minute rate limit. The token and message
+text are never logged.
+
+Digests use the fixed Moscow-time slots 15:00 and 23:00. If a slot failed, the
+next cycle retries that exact slot before selecting a newer one. A successful
+retry (or an empty slot) advances `last_slot_end_utc`; a failure records
+`failed`/`last_error` and does not advance it. When the process was stopped for
+one or more slot boundaries, the next run deliberately sends one catch-up
+digest for the latest due slot, so the `alert_digest_slot` table can have gaps;
+pending analyses from the missed period are still included (the selection lower
+bound is the last consumed slot), and delivered message ids are tracked
+individually, so no unsent item is deleted or silently marked sent.
+
 ### Company catalog
 
 The prefilter can use `config/companies.yaml` to recognise company spellings and
@@ -341,8 +361,11 @@ the package predictably.
 
 Configuration is loaded from environment variables. For local development the
 single supported way to load a `.env` file is **python-dotenv** (declared as a
-project dependency): `load_config()` calls `load_dotenv()` automatically when
-no explicit environment mapping is provided.
+project dependency). `load_config()` and `resolve_environment()` load the
+repository-root `.env` explicitly, so behavior does not depend on the current
+working directory or on the debugger/REPL. An explicit alternative path can be
+set with `REFERRAL_FINDER_ENV_FILE`; process-level variables still take
+precedence over values from `.env`.
 
 1. Copy the example file:
    ```
@@ -351,7 +374,10 @@ no explicit environment mapping is provided.
 2. Fill in real values in `.env`. Telegram credentials are required to run the
    collector; the offline test suite does not need them. AI is enabled
    separately and additionally requires `DEEPSEEK_API_KEY` when the DeepSeek
-   provider is used.
+   provider is used. Urgent alerts and digests stay off unless
+   `ALERTS_ENABLED=true`; when it is true, both `ALERT_BOT_TOKEN` and
+   `ALERT_CHAT_ID` are mandatory and startup fails with a clear configuration
+   error if either is missing.
 
 Variables:
 
@@ -365,6 +391,9 @@ Variables:
 | `TG_CHATS_FILE` | no | Chat list path (default `config/chats.txt`) |
 | `TG_COMPANIES_FILE` | no | Explicit company catalog path; overrides the repository default `config/companies.yaml` but not CLI `--companies` |
 | `CLASSIFY_ON_INGEST` | no | `true`/`1`/`on` to run the rule-based classifier on each saved message (default `false`) |
+| `ALERTS_ENABLED` | no | enable Telegram Bot API urgent alerts and fixed digests (default `false`) |
+| `ALERT_BOT_TOKEN` | when alerts are enabled | bot token; required if `ALERTS_ENABLED=true` |
+| `ALERT_CHAT_ID` | when alerts are enabled | numeric destination chat id; required if `ALERTS_ENABLED=true` |
 | `LLM_*` / `DEEPSEEK_API_KEY` | no | AI settings are listed in the AI classification section above |
 
 The live AI commands also load `.env` (via `resolve_environment`) when no explicit
@@ -389,12 +418,22 @@ so it happens right after connecting and before `catch_up()`.
 
 ## Run
 
+From Windows PowerShell use the single supported launcher (it works from any
+current directory, switches to the repository root, and uses the project venv):
+
+```
+.\run.ps1
+```
+
+The equivalent explicit command, run from the repository root, is:
+
 ```
 .\.venv\Scripts\python -m referral_finder
 ```
 
-Without required settings the command exits with a clear message and a non-zero
-code (it does not print a traceback).
+Do not run `src\referral_finder\__main__.py` directly. Without required settings
+the launcher exits with a clear message and a non-zero code (it does not print a
+traceback).
 
 With a valid `.env` and a non-empty `config/chats.txt`, the command opens the
 SQLite database at `DB_PATH`, starts the Telethon client, resolves any

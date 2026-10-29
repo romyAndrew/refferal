@@ -62,6 +62,13 @@ DEFAULT_LLM_BOOTSTRAP_ENABLED = True
 DEFAULT_ALERTS_ENABLED = False
 DEFAULT_ALERT_DIGEST_INTERVAL_HOURS = 12.0
 
+ENV_FILE_OVERRIDE = "REFERRAL_FINDER_ENV_FILE"
+# src/referral_finder/config.py -> repository root. Anchoring the default .env
+# here makes startup independent of the current working directory and of
+# python-dotenv's stack-frame search (which falls back to cwd in a debugger/REPL).
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_PROJECT_ENV_FILE = _PROJECT_ROOT / ".env"
+
 REQUIRED_VARS = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_PATH")
 
 TITLE_PREFIX = "title:"
@@ -247,19 +254,40 @@ def _require(env: Mapping[str, str], key: str) -> str:
     return value
 
 
+def default_env_file() -> Path:
+    """Return the single ``.env`` path used by automatic loading.
+
+    Priority: an explicit ``REFERRAL_FINDER_ENV_FILE`` override, then the
+    repository root ``.env`` (when present), then ``.env`` in the current
+    working directory. This does not use python-dotenv's implicit search, which
+    depends on the call stack and silently falls back to the cwd in a debugger
+    or an interactive session.
+    """
+    override = (os.environ.get(ENV_FILE_OVERRIDE) or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if _PROJECT_ENV_FILE.is_file():
+        return _PROJECT_ENV_FILE
+    return Path.cwd() / ".env"
+
+
 def resolve_environment(
     env: Optional[Mapping[str, str]] = None, *, env_file: Optional[str] = None
 ) -> Mapping[str, str]:
     """Return an explicit environment or load the local ``.env`` source.
 
-    Live commands use this without requiring Telegram credentials: it only
-    resolves the environment mapping, while :func:`load_config` has its own
-    Telegram validation.
+    When ``env_file`` is omitted the path from :func:`default_env_file` is used.
+    Process-level variables keep their normal precedence over ``.env`` values
+    (python-dotenv's default), so a one-off PowerShell ``$env:...`` override is
+    still possible. Live commands use this without requiring Telegram
+    credentials; :func:`load_config` performs its own Telegram validation.
     """
     if env is not None:
         return env
     if load_dotenv is not None:
-        load_dotenv(env_file)
+        path = Path(env_file).expanduser() if env_file is not None else default_env_file()
+        if path.is_file():
+            load_dotenv(str(path))
     return os.environ
 
 
@@ -292,9 +320,22 @@ def _alert_config_from_env(env: Mapping[str, str]) -> AlertConfig:
     if digest_interval_hours <= 0:
         raise ConfigError("ALERT_DIGEST_INTERVAL_HOURS must be positive")
 
+    bot_token = _get(env, "ALERT_BOT_TOKEN")
+    if enabled:
+        # Never silently turn alerts off when the operator explicitly enabled
+        # them: missing mandatory values are a configuration error.
+        if bot_token is None:
+            raise ConfigError(
+                "ALERTS_ENABLED=true requires ALERT_BOT_TOKEN to be set"
+            )
+        if chat_id is None:
+            raise ConfigError(
+                "ALERTS_ENABLED=true requires ALERT_CHAT_ID to be set"
+            )
+
     return AlertConfig(
         enabled=enabled,
-        bot_token=_get(env, "ALERT_BOT_TOKEN"),
+        bot_token=bot_token,
         chat_id=chat_id,
         digest_interval_hours=digest_interval_hours,
     )

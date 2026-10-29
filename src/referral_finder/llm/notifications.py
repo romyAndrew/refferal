@@ -38,14 +38,46 @@ TEST_MESSAGE = "Referral Finder: test notification"
 
 _PUBLIC_TME_RE = re.compile(r"^https://t\.me/([^/]+)(?:/.*)?$")
 _PRIVATE_TME_RE = re.compile(r"^https://t\.me/c/(\d+)(?:/.*)?$")
+_MAX_ERROR_DETAIL_CHARS = 300
 
 
 class NotificationError(RuntimeError):
-    """Generic Bot API failure without secrets or user content."""
+    """Bot API failure with a safe, non-secret root-cause description."""
 
 
 class NotificationConfigError(NotificationError):
     """Raised when the bot token or target chat is missing."""
+
+
+def _one_line(value: str, limit: int = _MAX_ERROR_DETAIL_CHARS) -> str:
+    cleaned = " ".join(str(value).split())
+    return cleaned[:limit]
+
+
+def _api_error_description(body: bytes) -> Optional[str]:
+    """Extract Telegram's safe ``description`` from an error response body."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    description = data.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return None
+    return _one_line(description)
+
+
+def format_error_detail(exc: BaseException) -> str:
+    """Short error text used for logs and durable notification state.
+
+    Messages produced by this module are already sanitized. This helper keeps
+    the specific root cause (HTTP status, Telegram description, connection
+    type) instead of collapsing every failure to just ``NotificationError``.
+    """
+    message = str(exc).strip()
+    detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return _one_line(detail)
 
 
 @dataclass(frozen=True)
@@ -83,11 +115,24 @@ class UrllibBotApiTransport:
                 return BotApiResponse(int(response.status), response.read())
         except urllib.error.HTTPError as exc:
             return BotApiResponse(int(exc.code), exc.read())
-        except urllib.error.URLError:
-            # Suppress the cause: it may contain the token-bearing URL.
-            raise NotificationError("Bot API request failed") from None
-        except Exception:
-            raise NotificationError("Bot API request failed") from None
+        except urllib.error.URLError as exc:
+            # Never include the URL (it contains the token). The reason type is
+            # enough to distinguish DNS, refused connection, TLS and timeouts.
+            reason = getattr(exc, "reason", None)
+            reason_name = type(reason).__name__ if reason is not None else type(exc).__name__
+            raise NotificationError(
+                f"Bot API connection failed ({type(exc).__name__}: {reason_name})"
+            ) from None
+        except TimeoutError:
+            raise NotificationError("Bot API connection timed out") from None
+        except OSError as exc:
+            raise NotificationError(
+                f"Bot API connection failed ({type(exc).__name__})"
+            ) from None
+        except Exception as exc:
+            raise NotificationError(
+                f"Bot API transport failed ({type(exc).__name__})"
+            ) from None
 
 
 class AlertBotClient:
@@ -116,6 +161,14 @@ class AlertBotClient:
 
     def __repr__(self) -> str:
         return f"AlertBotClient(chat_id={self._chat_id!r}, token='***')"
+
+    def _sanitize(self, text: str) -> str:
+        """Remove the bot token from any diagnostic text."""
+        return _one_line(str(text).replace(self._token, "***"))
+
+    def safe_error_detail(self, exc: BaseException) -> str:
+        """Root-cause text safe for logs and SQLite (never the token)."""
+        return self._sanitize(format_error_detail(exc))
 
     def send_test_message(self) -> None:
         """Send exactly one test message to the configured ``ALERT_CHAT_ID``."""
@@ -169,23 +222,42 @@ class AlertBotClient:
             response = self._transport.request(
                 method, self._token, payload, self._timeout
             )
-        except NotificationError:
-            raise
-        except Exception:
-            raise NotificationError("Bot API request failed") from None
-
-        if response.status != 200:
+        except NotificationError as exc:
+            # The transport already produced a safe, specific explanation.
+            raise NotificationError(self._sanitize(str(exc))) from None
+        except Exception as exc:
             raise NotificationError(
-                f"Bot API {method} failed with HTTP {response.status}"
-            )
+                self._sanitize(
+                    f"Bot API {method} transport failed "
+                    f"({type(exc).__name__})"
+                )
+            ) from None
+
+        description = _api_error_description(response.body)
+        if response.status != 200:
+            message = f"Bot API {method} failed with HTTP {response.status}"
+            if description:
+                message = f"{message}: {description}"
+            raise NotificationError(self._sanitize(message))
 
         try:
             data = json.loads(response.body.decode("utf-8"))
         except (UnicodeError, ValueError):
-            raise NotificationError("Bot API returned invalid JSON") from None
+            raise NotificationError(
+                self._sanitize(
+                    f"Bot API {method} returned invalid JSON "
+                    f"(HTTP {response.status})"
+                )
+            ) from None
 
         if not isinstance(data, dict) or not data.get("ok"):
-            raise NotificationError(f"Bot API {method} rejected the request")
+            message = f"Bot API {method} rejected the request"
+            error_code = data.get("error_code") if isinstance(data, dict) else None
+            if isinstance(error_code, int):
+                message = f"{message} (error_code={error_code})"
+            if description:
+                message = f"{message}: {description}"
+            raise NotificationError(self._sanitize(message))
         return data.get("result")
 
 
@@ -291,13 +363,17 @@ async def send_html_message(client, text: str) -> None:
         await asyncio.to_thread(client.send_message, text)
 
 
+DEFAULT_ALERT_MAX_ATTEMPTS = 3
+DEFAULT_ALERT_RETRY_INTERVAL_SECONDS = 60
+
+
 class AlertNotifier:
     """Send and persist at most one alert per message/category.
 
     Only successful ``referral_request`` analyses are eligible. Bot API errors
     are contained here (the caller's classification/worker continues); a failed
-    attempt is recorded and can be retried, while a sent alert is skipped
-    forever, including after a restart.
+    attempt is recorded with its safe root cause and retried later, while a sent
+    alert is skipped forever, including after a restart.
     """
 
     def __init__(
@@ -306,47 +382,45 @@ class AlertNotifier:
         client: AlertBotClient,
         *,
         clock: Optional[Callable[[], int]] = None,
+        max_attempts: int = DEFAULT_ALERT_MAX_ATTEMPTS,
+        retry_interval_seconds: int = DEFAULT_ALERT_RETRY_INTERVAL_SECONDS,
     ):
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if retry_interval_seconds < 0:
+            raise ValueError("retry_interval_seconds must not be negative")
         self._store = store
         self._client = client
         self._clock = clock or (lambda: int(time.time()))
+        self._max_attempts = int(max_attempts)
+        self._retry_interval_seconds = int(retry_interval_seconds)
 
-    async def notify(self, chat_id: int, message_id: int, analysis) -> bool:
-        if analysis is None:
-            return False
-        if analysis.category != REFERRAL_REQUEST or analysis.relevant is not True:
-            return False
+    def _error_detail(self, exc: BaseException) -> str:
+        safe = getattr(self._client, "safe_error_detail", None)
+        if callable(safe):
+            return safe(exc)
+        return format_error_detail(exc)
 
-        try:
-            if self._store.notification_is_sent(
-                chat_id, message_id, REFERRAL_REQUEST
-            ):
-                return False
-        except Exception:
-            # If the durable state cannot be read, do not risk a duplicate.
-            logger.exception("Failed to read alert notification state")
-            return False
-
-        try:
-            metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
-        except Exception:
-            metadata = {}
+    async def _send_and_record(
+        self, chat_id: int, message_id: int, metadata: Dict[str, Any]
+    ) -> bool:
         text = format_referral_request_alert(metadata)
         try:
             await send_html_message(self._client, text)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            error = self._error_detail(exc)
             logger.warning(
                 "Alert notification failed (%s); classification is unaffected.",
-                type(exc).__name__,
+                error,
             )
             try:
                 self._store.mark_notification_failed(
                     chat_id,
                     message_id,
                     REFERRAL_REQUEST,
-                    type(exc).__name__,
+                    error,
                     failed_at_utc=self._clock(),
                 )
             except Exception:
@@ -364,6 +438,64 @@ class AlertNotifier:
             logger.exception("Failed to store alert notification status")
             return False
         return True
+
+    async def notify(self, chat_id: int, message_id: int, analysis) -> bool:
+        if analysis is None:
+            return False
+        if analysis.category != REFERRAL_REQUEST or analysis.relevant is not True:
+            return False
+
+        try:
+            stored = self._store.get_notification(
+                chat_id, message_id, REFERRAL_REQUEST
+            )
+        except Exception:
+            # If the durable state cannot be read, do not risk a duplicate.
+            logger.exception("Failed to read alert notification state")
+            return False
+        if stored is not None:
+            if stored["status"] == "sent":
+                return False
+            if int(stored.get("attempts", 0)) >= self._max_attempts:
+                return False
+
+        try:
+            metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
+        except Exception:
+            metadata = {}
+        return await self._send_and_record(chat_id, message_id, metadata)
+
+    async def retry_failed(self, *, limit: int = 25) -> int:
+        """Retry durable failed alerts that are due and below the attempt cap.
+
+        A failure is never deleted or marked sent without a confirmed Bot API
+        success. Retries are rate-limited by ``retry_interval_seconds`` so a
+        multi-hour outage does not burn through the cap on every poll.
+        """
+        now = int(self._clock())
+        cutoff = now - self._retry_interval_seconds
+        try:
+            rows = self._store.list_failed_notifications(
+                cutoff, self._max_attempts, limit
+            )
+        except Exception:
+            logger.exception("Failed to read pending alert notifications")
+            return 0
+
+        sent = 0
+        for row in rows:
+            chat_id = int(row["chat_id"])
+            message_id = int(row["message_id"])
+            try:
+                metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
+            except Exception:
+                logger.exception("Failed to read alert message metadata")
+                metadata = {}
+            if await self._send_and_record(chat_id, message_id, metadata):
+                sent += 1
+        if sent:
+            logger.info("Retried and delivered %d alert notification(s).", sent)
+        return sent
 
 
 def alert_client_from_config(config, *, transport=None) -> Optional[AlertBotClient]:

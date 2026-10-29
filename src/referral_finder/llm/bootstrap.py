@@ -199,6 +199,7 @@ class BootstrapSteadyWorker:
                     await self._run_bootstrap_cycle()
                 if self._bootstrap_done and not self._stop.is_set():
                     await self._run_steady_cycle()
+                await self._retry_notifications()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -285,6 +286,20 @@ class BootstrapSteadyWorker:
             raise
         except Exception:
             logger.exception("AI worker alert notification failed")
+
+    async def _retry_notifications(self) -> None:
+        """Retry durable failed alerts; never breaks analysis."""
+        if self._notifier is None:
+            return
+        retry = getattr(self._notifier, "retry_failed", None)
+        if not callable(retry):
+            return
+        try:
+            await retry()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AI worker alert retry failed")
 
     def _steady_batch(self) -> List[PendingRow]:
         for chunk in self._store.iter_ai_unprocessed(

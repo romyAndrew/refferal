@@ -269,6 +269,16 @@ FROM message_notifications
 WHERE chat_id = ? AND message_id = ? AND category = ?
 """
 
+_SELECT_FAILED_NOTIFICATIONS = """
+SELECT chat_id, message_id, category, attempts, error, updated_at_utc
+FROM message_notifications
+WHERE status = 'failed'
+  AND attempts < ?
+  AND updated_at_utc <= ?
+ORDER BY updated_at_utc, chat_id, message_id
+LIMIT ?
+"""
+
 _MARK_NOTIFICATION_SENT = """
 INSERT INTO message_notifications (
     chat_id, message_id, category, status, attempts, error,
@@ -405,6 +415,17 @@ SELECT slot_id, slot_end_utc, period_start_utc, period_end_utc, status,
        error, sent_at_utc, updated_at_utc
 FROM alert_digest_slot
 WHERE slot_id = ?
+"""
+
+_SELECT_FAILED_ALERT_DIGEST_SLOT = """
+SELECT slot_id, slot_end_utc, period_start_utc, period_end_utc, status,
+       error, sent_at_utc, updated_at_utc
+FROM alert_digest_slot
+WHERE status = 'failed'
+  AND slot_end_utc > ?
+  AND slot_end_utc <= ?
+ORDER BY slot_end_utc
+LIMIT 1
 """
 
 _SELECT_ALERT_DIGEST_PENDING = """
@@ -1510,6 +1531,29 @@ class MessageStore:
         stored = self.get_notification(chat_id, message_id, category)
         return stored is not None and stored["status"] == "sent"
 
+    def list_failed_notifications(
+        self, updated_before_utc: int, max_attempts: int, limit: int = 25
+    ) -> list:
+        """Return retryable failed alerts that have not exceeded the cap.
+
+        Rows are never deleted by this query; the caller re-sends and then
+        records either a confirmed success or another failure.
+        """
+        return [
+            {
+                "chat_id": int(row[0]),
+                "message_id": int(row[1]),
+                "category": row[2],
+                "attempts": int(row[3]),
+                "error": row[4],
+                "updated_at_utc": int(row[5]),
+            }
+            for row in self._conn.execute(
+                _SELECT_FAILED_NOTIFICATIONS,
+                (int(max_attempts), int(updated_before_utc), int(limit)),
+            ).fetchall()
+        ]
+
     def mark_notification_sent(
         self,
         chat_id,
@@ -1607,6 +1651,30 @@ class MessageStore:
         """Return a stored digest slot, or ``None``."""
         row = self._conn.execute(
             _SELECT_ALERT_DIGEST_SLOT, (str(slot_id),)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "slot_id": row[0],
+            "slot_end_utc": int(row[1]),
+            "period_start_utc": int(row[2]),
+            "period_end_utc": int(row[3]),
+            "status": row[4],
+            "error": row[5],
+            "sent_at_utc": None if row[6] is None else int(row[6]),
+            "updated_at_utc": int(row[7]),
+        }
+
+    def get_failed_alert_digest_slot(
+        self, after_utc: int, now_utc: int
+    ) -> Optional[dict]:
+        """Earliest failed digest slot in ``(after_utc, now_utc]``, if any.
+
+        Used to retry the exact failed slot before a newer due slot is chosen.
+        """
+        row = self._conn.execute(
+            _SELECT_FAILED_ALERT_DIGEST_SLOT,
+            (int(after_utc), int(now_utc)),
         ).fetchone()
         if row is None:
             return None

@@ -31,6 +31,7 @@ from .notifications import (
     chat_display_name,
     chat_link_from_metadata,
     escape_html,
+    format_error_detail,
     format_message_time,
     html_link,
     message_link_from_metadata,
@@ -430,7 +431,18 @@ class AlertDigestWorker:
             if state["last_slot_end_utc"] is not None
             else state["activated_at_utc"]
         )
-        slot = latest_due_slot(now, after_utc=after)
+        failed = self._store.get_failed_alert_digest_slot(after, now)
+        if failed is not None:
+            # Retry the exact failed slot before a newer due slot. Otherwise the
+            # failure would be orphaned when the clock moves past it.
+            slot = DigestSlot(
+                slot_id=failed["slot_id"],
+                slot_end_utc=failed["slot_end_utc"],
+                period_start_utc=failed["period_start_utc"],
+                period_end_utc=failed["period_end_utc"],
+            )
+        else:
+            slot = latest_due_slot(now, after_utc=after)
         if slot is None:
             return DigestResult("not_due")
 
@@ -482,7 +494,8 @@ class AlertDigestWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                error = type(exc).__name__
+                safe = getattr(self._client, "safe_error_detail", None)
+                error = safe(exc) if callable(safe) else format_error_detail(exc)
                 self.last_error = error
                 try:
                     self._store.mark_alert_digest_error(

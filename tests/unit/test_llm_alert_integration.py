@@ -52,6 +52,31 @@ class FakeAlertClient:
         self.messages.append(text)
 
 
+class Clock:
+    def __init__(self, now):
+        self.now = int(now)
+
+    def __call__(self):
+        return int(self.now)
+
+    def advance(self, seconds):
+        self.now += int(seconds)
+
+
+class FlakyAlertClient:
+    def __init__(self):
+        self.messages = []
+        self.calls = 0
+
+    def send_message(self, text, parse_mode=None):
+        self.calls += 1
+        if self.calls == 1:
+            raise NotificationError(
+                "Bot API sendMessage failed with HTTP 400: chat not found"
+            )
+        self.messages.append(text)
+
+
 def referral_provider():
     return FakeProvider(
         handler=lambda request: AnalysisResult(
@@ -180,5 +205,75 @@ async def test_bot_api_error_does_not_break_classification_or_worker(tmp_path):
         # Both messages were still classified successfully.
         assert worker.last_error is None
         assert worker.processed == 2
+    finally:
+        store.close()
+
+
+async def test_failed_alert_stores_root_cause_and_is_retried(tmp_path):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        seed(store, 1)
+        clock = Clock(1000)
+        client = FlakyAlertClient()
+        notifier = AlertNotifier(
+            store,
+            client,
+            clock=clock,
+            max_attempts=3,
+            retry_interval_seconds=60,
+        )
+        analysis = AnalysisResult(REFERRAL_REQUEST, True, 0.9, "ok")
+
+        assert await notifier.notify(CHAT, 1, analysis) is False
+        failed = store.get_notification(CHAT, 1, REFERRAL_REQUEST)
+        assert failed["status"] == "failed"
+        assert failed["attempts"] == 1
+        assert failed["sent_at_utc"] is None
+        assert "HTTP 400" in failed["error"]
+        assert "chat not found" in failed["error"]
+        assert "NotificationError" in failed["error"]
+
+        # Rate-limited: no retry before the configured interval.
+        assert await notifier.retry_failed() == 0
+        assert client.calls == 1
+
+        clock.advance(61)
+        assert await notifier.retry_failed() == 1
+        sent = store.get_notification(CHAT, 1, REFERRAL_REQUEST)
+        assert sent["status"] == "sent"
+        assert sent["attempts"] == 2
+        assert sent["sent_at_utc"] == clock.now
+        assert len(client.messages) == 1
+    finally:
+        store.close()
+
+
+async def test_failed_alert_retries_stop_at_attempt_cap(tmp_path):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        seed(store, 1)
+        clock = Clock(1000)
+        client = FakeAlertClient(error=NotificationError("bot down"))
+        notifier = AlertNotifier(
+            store,
+            client,
+            clock=clock,
+            max_attempts=2,
+            retry_interval_seconds=0,
+        )
+        analysis = AnalysisResult(REFERRAL_REQUEST, True, 0.9, "ok")
+
+        assert await notifier.notify(CHAT, 1, analysis) is False
+        assert await notifier.retry_failed() == 0
+        failed = store.get_notification(CHAT, 1, REFERRAL_REQUEST)
+        assert failed["status"] == "failed"
+        assert failed["attempts"] == 2
+        assert failed["sent_at_utc"] is None
+
+        # At the cap the row is preserved but no further request is made.
+        assert await notifier.retry_failed() == 0
+        assert notifier._store.get_notification(
+            CHAT, 1, REFERRAL_REQUEST
+        )["attempts"] == 2
     finally:
         store.close()

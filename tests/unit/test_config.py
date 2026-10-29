@@ -5,12 +5,16 @@ never read real local settings and require no Telegram credentials.
 """
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
 
+import referral_finder.config as config_module
 from referral_finder.config import (
+    ENV_FILE_OVERRIDE,
     ConfigError,
+    default_env_file,
     load_config,
     parse_chats_file,
     resolve_environment,
@@ -326,6 +330,32 @@ def test_alert_id_and_interval_validation():
         load_alert_config({"ALERT_DIGEST_INTERVAL_HOURS": "0"})
 
 
+def test_enabled_alerts_require_bot_token_and_chat_id():
+    from referral_finder.config import load_alert_config
+
+    with pytest.raises(ConfigError, match="ALERT_BOT_TOKEN"):
+        load_alert_config(
+            {"ALERTS_ENABLED": "true", "ALERT_CHAT_ID": "-100123"}
+        )
+    with pytest.raises(ConfigError, match="ALERT_CHAT_ID"):
+        load_alert_config(
+            {"ALERTS_ENABLED": "true", "ALERT_BOT_TOKEN": "token"}
+        )
+    with pytest.raises(ConfigError, match="ALERT_BOT_TOKEN"):
+        load_config(
+            make_env(ALERTS_ENABLED="true", ALERT_CHAT_ID="-100123")
+        )
+
+
+def test_disabled_alerts_do_not_require_bot_credentials(tmp_path):
+    config = load_config(
+        make_env(ALERTS_ENABLED="false"), chats_file=tmp_path / "chats.txt"
+    )
+    assert config.alerts_enabled is False
+    assert config.alert_bot_token is None
+    assert config.alert_chat_id is None
+
+
 def test_resolve_llm_max_api_requests_per_day_default_and_override():
     assert resolve_llm_max_api_requests_per_day({}) == 10000
     assert (
@@ -353,3 +383,47 @@ def test_resolve_environment_reads_explicit_temp_env_file(tmp_path, monkeypatch)
 
     assert env["LLM_MAX_API_REQUESTS_PER_DAY"] == "3"
     assert resolve_llm_max_api_requests_per_day(env) == 3
+
+
+def test_default_env_file_is_project_root_not_current_directory(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    project_env = project / ".env"
+    project_env.write_text(
+        "REFERRAL_AUDIT_ENV_MARKER=from-project\n", encoding="utf-8"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".env").write_text(
+        "REFERRAL_AUDIT_ENV_MARKER=from-cwd\n", encoding="utf-8"
+    )
+
+    monkeypatch.delenv(ENV_FILE_OVERRIDE, raising=False)
+    monkeypatch.delenv("REFERRAL_AUDIT_ENV_MARKER", raising=False)
+    monkeypatch.setattr(config_module, "_PROJECT_ENV_FILE", project_env)
+    monkeypatch.chdir(elsewhere)
+
+    try:
+        assert default_env_file() == project_env
+        environment = resolve_environment()
+        assert environment["REFERRAL_AUDIT_ENV_MARKER"] == "from-project"
+    finally:
+        os.environ.pop("REFERRAL_AUDIT_ENV_MARKER", None)
+
+
+def test_env_file_override_is_honored_from_any_directory(tmp_path, monkeypatch):
+    env_file = tmp_path / "custom.env"
+    env_file.write_text(
+        "REFERRAL_AUDIT_OVERRIDE_MARKER=custom\n", encoding="utf-8"
+    )
+    monkeypatch.setenv(ENV_FILE_OVERRIDE, str(env_file))
+    monkeypatch.delenv("REFERRAL_AUDIT_OVERRIDE_MARKER", raising=False)
+
+    try:
+        assert default_env_file() == env_file
+        environment = resolve_environment()
+        assert environment["REFERRAL_AUDIT_OVERRIDE_MARKER"] == "custom"
+    finally:
+        os.environ.pop("REFERRAL_AUDIT_OVERRIDE_MARKER", None)

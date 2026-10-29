@@ -319,14 +319,16 @@ async def test_bot_api_error_keeps_slot_and_items_for_retry(tmp_path):
 
         failed = await worker.run_once()
         assert failed.status == "failed"
-        assert failed.error == "NotificationError"
+        assert failed.error.startswith("NotificationError")
+        assert "bot down" in failed.error
         assert client.messages == []
         assert pending_ids(store, ACTIVATION_MID, SLOT_A_END) == [1, 2]
         state = store.get_alert_digest_state()
         assert state["last_slot_end_utc"] is None
-        assert state["last_error"] == "NotificationError"
+        assert "bot down" in state["last_error"]
         slot = latest_due_slot(SLOT_A_END, after_utc=ACTIVATION_MID)
         assert store.get_alert_digest_slot(slot.slot_id)["status"] == "failed"
+        assert "bot down" in store.get_alert_digest_slot(slot.slot_id)["error"]
 
         client.fail_calls = set()
         retry = await worker.run_once()
@@ -335,6 +337,35 @@ async def test_bot_api_error_keeps_slot_and_items_for_retry(tmp_path):
         assert "https://t.me/testchat/1" in all_text(client)
         assert "https://t.me/testchat/2" in all_text(client)
         assert pending_ids(store, ACTIVATION_MID, SLOT_A_END) == []
+    finally:
+        store.close()
+
+
+async def test_failed_slot_is_retried_after_clock_moves_to_a_newer_slot(
+    tmp_path,
+):
+    store = MessageStore(tmp_path / "m.db")
+    try:
+        activate(store, ACTIVATION_MID)
+        clock = Clock(SLOT_A_END)
+        client = FakeDigestClient(fail_calls={1})
+        worker = make_worker(store, client, clock)
+        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=msk(23, 10))
+
+        failed = await worker.run_once()
+        assert failed.status == "failed"
+        failed_slot = store.get_alert_digest_slot(failed.slot_id)
+        assert failed_slot["status"] == "failed"
+
+        # A later due slot must not cause the failed one to be orphaned.
+        clock.now = msk(24, 15)
+        client.fail_calls = set()
+        retry = await worker.run_once()
+        assert retry.status == "sent"
+        assert retry.slot_id == failed.slot_id
+        assert retry.messages == 1
+        assert store.get_alert_digest_slot(failed.slot_id)["status"] == "sent"
+        assert store.get_alert_digest_state()["last_slot_end_utc"] == SLOT_A_END
     finally:
         store.close()
 
