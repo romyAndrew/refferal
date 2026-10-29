@@ -59,6 +59,9 @@ class FakeClient:
     def __init__(self):
         self.calls = []
         self.handlers = []
+        self.dialogs = []
+        # Updates "missed" while offline; catch_up delivers them to handlers.
+        self.updates = []
 
     def add_event_handler(self, handler, builder):
         self.calls.append("add_event_handler")
@@ -69,6 +72,13 @@ class FakeClient:
 
     async def catch_up(self):
         self.calls.append("catch_up")
+        for event in self.updates:
+            for handler, _builder in self.handlers:
+                await handler(event)
+
+    async def get_dialogs(self):
+        self.calls.append("get_dialogs")
+        return self.dialogs
 
     async def run_until_disconnected(self):
         self.calls.append("run_until_disconnected")
@@ -78,6 +88,39 @@ class FakeClient:
 
     async def disconnect(self):
         self.calls.append("disconnect")
+
+
+class RecordingWriter:
+    """Minimal writer stand-in that records submitted messages."""
+
+    def __init__(self):
+        self.started = False
+        self.messages = []
+
+    async def start(self):
+        self.started = True
+
+    async def stop(self):
+        pass
+
+    async def submit(self, message):
+        self.messages.append(message)
+
+
+class FakeDialog:
+    def __init__(self, name, entity):
+        self.name = name
+        self.entity = entity
+
+
+class FakeForumEntity:
+    def __init__(self, entity_id, title):
+        self.id = entity_id
+        self.title = title
+        self.megagroup = True
+        self.forum = True
+        self.username = None
+        self.noforwards = None
 
 
 # --- chat id parsing -----------------------------------------------------
@@ -198,6 +241,44 @@ async def test_runner_registers_before_start_and_catch_up(tmp_path):
         "catch_up",
         "run_until_disconnected",
     ]
+
+
+async def test_catch_up_delivers_recovered_updates_to_registered_handler(tmp_path):
+    client = FakeClient()
+    writer = RecordingWriter()
+    client.updates = [FakeEvent(message_id=7, raw_text="missed referral message")]
+    runner = TelegramRunner(
+        make_config(tmp_path), client=client, writer=writer
+    )
+
+    await runner.start()
+
+    assert client.calls[:3] == ["add_event_handler", "start", "catch_up"]
+    assert writer.started is True
+    assert [message.message_id for message in writer.messages] == [7]
+    assert writer.messages[0].text == "missed referral message"
+
+
+async def test_title_config_catches_up_after_resolution_and_registration(tmp_path):
+    entity = FakeForumEntity(1001, "Referral Forum")
+    client = FakeClient()
+    client.dialogs = [FakeDialog("Referral Forum", entity)]
+    writer = RecordingWriter()
+    client.updates = [
+        FakeEvent(chat_id=1001, message_id=8, raw_text="missed forum message")
+    ]
+    runner = TelegramRunner(
+        make_config(tmp_path, chats=("title:Referral Forum",)),
+        client=client,
+        writer=writer,
+    )
+
+    await runner.start()
+
+    assert client.calls.index("get_dialogs") < client.calls.index("add_event_handler")
+    assert client.calls.index("add_event_handler") < client.calls.index("catch_up")
+    assert [message.message_id for message in writer.messages] == [8]
+    assert writer.messages[0].topic_id == 1  # implicit General topic
 
 
 async def test_runner_shutdown_disconnects(tmp_path):
