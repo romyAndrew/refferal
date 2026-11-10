@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..classifier import REFERRAL_REQUEST
+from .routing import ROUTE_INSTANT, route_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -442,7 +443,7 @@ class AlertNotifier:
     async def notify(self, chat_id: int, message_id: int, analysis) -> bool:
         if analysis is None:
             return False
-        if analysis.category != REFERRAL_REQUEST or analysis.relevant is not True:
+        if route_analysis(analysis) != ROUTE_INSTANT:
             return False
 
         try:

@@ -24,8 +24,12 @@ from typing import Tuple
 
 from .classifier import normalize
 
-# Bump whenever the rules change; evaluations and stored selections must be
-# attributable to an explicit prefilter version.
+# Deliberately pinned to the pre-upgrade value. The selection joins a message's
+# stored decision by this version; incrementing it would make every message
+# without a row for the new version eligible again and re-check historical
+# history. The current rules below still apply to all new incoming messages,
+# which have no stored decision yet. A future history migration must be explicit
+# and use its own cutoff/state.
 PREFILTER_VERSION = "prefilter-2026.11.1"
 
 
@@ -52,12 +56,34 @@ class PrefilterRule:
 # --- recognition fragments -----------------------------------------------
 # Distributed domain terms that are distinctive enough to fire on their own.
 _REFERRAL = (
-    r"(?:реферал\w*|рефк\w*|реф[-\s]?код\w*|пригласительн\w*|инвайт\w*|"
-    r"refer\w*|refk\w*|invite\w*)"
+    r"(?:реферал\w*|рефк\w*|реф[-\s]?код\w*|пригласительн\w*|приглаш\w*|"
+    r"приглас\w*|инвайт\w*|refer\w*|refk\w*|invite\w*)"
 )
 _COURIER = r"(?:курьер\w*|курер\w*|courier\w*|kuryer\w*|kurier\w*)"
 _DELIVERY = r"(?:доставк\w*|развоз\w*|deliver\w*|dostavk\w*)"
 _JOB_KIND = r"(?:пеш(?:ий|ем|ком|еход\w*)|вело\w*|самокат\w*|водител\w*)"
+
+# A code/link request can be phrased without any explicit referral word, for
+# example "Есть код для подключения?" or "Нужна ссылка для регистрации". Such
+# messages must still reach the AI stage; otherwise a likely lead would be
+# dropped before classification. The code/link word must sit next to an access
+# context so bare mentions (e.g. "код от домофона") do not open the gate.
+_ACCESS_CODE = r"(?:промокод\w*|купон\w*|код\w*|ссылк\w*|link\w*|code\w*)"
+_ACCESS_CONTEXT = (
+    r"(?:подключ\w*|регистрац\w*|зарегистр\w*|оформл\w*|приглаш\w*|"
+    r"приглас\w*|инвайт\w*|invite\w*|register\w*|sign[\s-]?up)"
+)
+_REFERRAL_CODE_REQUEST = (
+    r"(?:"
+    + _ACCESS_CODE
+    + r"[^.!?]{0,40}?"
+    + _ACCESS_CONTEXT
+    + r"|"
+    + _ACCESS_CONTEXT
+    + r"[^.!?]{0,40}?"
+    + _ACCESS_CODE
+    + r")"
+)
 
 # Delivery-company names recognized by their stems, independent of inflection.
 # Bare mentions are deliberately not enough: the stem must co-occur with a work
@@ -170,6 +196,7 @@ def _rule(rule_id: str, pattern: str) -> PrefilterRule:
 # Order is stable and defines the order of ``rule_ids`` in a result.
 RULES: Tuple[PrefilterRule, ...] = (
     _rule("prefilter.referral", _REFERRAL),
+    _rule("prefilter.referral_code_request", _REFERRAL_CODE_REQUEST),
     _rule("prefilter.courier", _COURIER),
     _rule("prefilter.delivery", _DELIVERY),
     _rule("prefilter.job_kind", _JOB_KIND),

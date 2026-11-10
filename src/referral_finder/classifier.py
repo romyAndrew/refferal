@@ -16,6 +16,11 @@ person, employee, colleague or acquaintance connected to a company or service,
 without asking for a job or a referral link; the author's intent may be unknown
 and must not be treated as a confirmed lead.
 
+``REFERRAL_INQUIRY`` and ``PAYOUT_STATUS_INQUIRY`` are AI-only categories used
+for notification routing. The former is a weak referral-related message whose
+intent is unclear (digest); the latter is a question about when referral payouts
+arrive, never about getting a code or link (never notified).
+
 Language coverage: Russian, common English delivery/job/referral terms, and
 common transliteration. ``score`` is a heuristic weight sum, **not** a
 calibrated probability, and must not be presented as one.
@@ -39,6 +44,12 @@ RECRUITMENT_OFFER = "recruitment_offer"
 # Weak signal: a search for a person/employee/acquaintance tied to a company,
 # without a job or referral request. LLM-only for now (no rule below).
 COMPANY_CONTACT_SEARCH = "company_contact_search"
+# Weak referral topic: the message may be about a referral program, but it is
+# not clear enough that the author wants a code/link. Digest only.
+REFERRAL_INQUIRY = "referral_inquiry"
+# The author asks about referral payout timing/status, not for a code/link.
+# Never notified, even when the text mentions "рефералка"/"рефка".
+PAYOUT_STATUS_INQUIRY = "payout_status_inquiry"
 IRRELEVANT = "irrelevant"
 UNCERTAIN = "uncertain"
 
@@ -55,7 +66,11 @@ RULE_CATEGORIES: Tuple[str, ...] = (
 
 # Categories accepted by the shared/LLM taxonomy but never emitted by the rule
 # engine or stored in message_classifications.
-AI_ONLY_CATEGORIES: Tuple[str, ...] = (COMPANY_CONTACT_SEARCH,)
+AI_ONLY_CATEGORIES: Tuple[str, ...] = (
+    COMPANY_CONTACT_SEARCH,
+    REFERRAL_INQUIRY,
+    PAYOUT_STATUS_INQUIRY,
+)
 
 CATEGORIES: Tuple[str, ...] = (
     REFERRAL_REQUEST,
@@ -63,6 +78,8 @@ CATEGORIES: Tuple[str, ...] = (
     REFERRAL_OFFER,
     RECRUITMENT_OFFER,
     COMPANY_CONTACT_SEARCH,
+    REFERRAL_INQUIRY,
+    PAYOUT_STATUS_INQUIRY,
     IRRELEVANT,
     UNCERTAIN,
 )

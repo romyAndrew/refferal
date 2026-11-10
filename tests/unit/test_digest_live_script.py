@@ -6,7 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from referral_finder.classifier import JOB_INTEREST
+from referral_finder.classifier import REFERRAL_INQUIRY
 from referral_finder.llm.schema import AnalysisResult, ai_analysis_row
 from referral_finder.models import IncomingMessage
 from referral_finder.storage import MessageStore
@@ -52,7 +52,7 @@ def _seed_source(path):
                 ai_analysis_row(
                     CHAT,
                     1,
-                    AnalysisResult(JOB_INTEREST, True, 0.9, "test"),
+                    AnalysisResult(REFERRAL_INQUIRY, True, 0.9, "test"),
                     provider="fake",
                     model="fake-model",
                     prompt_version="prompt-v1",
@@ -95,7 +95,7 @@ def test_dry_run_copies_database_and_never_touches_source(tmp_path, capsys):
         source_store.close()
 
 
-def test_dry_run_explains_when_no_job_interest_result_exists(tmp_path, capsys):
+def test_dry_run_explains_when_no_digest_eligible_result_exists(tmp_path, capsys):
     source = tmp_path / "empty.db"
     MessageStore(source).close()
 
@@ -105,7 +105,7 @@ def test_dry_run_explains_when_no_job_interest_result_exists(tmp_path, capsys):
     captured = capsys.readouterr()
 
     assert exit_code == 2
-    assert "No successful relevant job_interest" in captured.err
+    assert "No successful relevant digest-eligible" in captured.err
 
 
 def test_live_requires_expected_recipient_before_any_network(tmp_path, capsys):

@@ -37,6 +37,7 @@ from referral_finder.config import (
     resolve_environment,
 )
 from referral_finder.llm.digest import (
+    DIGEST_CATEGORIES,
     AlertDigestWorker,
     next_due_slot,
 )
@@ -90,23 +91,25 @@ def copy_database(source: Path, destination: Path) -> None:
         source_conn.close()
 
 
-def choose_job_interest(store: MessageStore, chat_id: int):
+def choose_digest_message(store: MessageStore, chat_id: int):
+    placeholders = ",".join("?" for _ in DIGEST_CATEGORIES)
     return store._conn.execute(
-        """
+        f"""
         SELECT a.chat_id, a.message_id, a.analyzed_at_utc, m.date_utc,
-               m.text, m.message_url, m.chat_title, m.chat_username
+               m.text, m.message_url, m.chat_title, m.chat_username,
+               a.category
         FROM message_ai_analysis a
         JOIN messages m
           ON m.chat_id = a.chat_id AND m.message_id = a.message_id
         WHERE a.status = 'ok'
           AND a.relevant = 1
-          AND a.category = 'job_interest'
+          AND a.category IN ({placeholders})
           AND a.chat_id = ?
           AND m.text IS NOT NULL
         ORDER BY a.analyzed_at_utc DESC, a.message_id DESC
         LIMIT 1
         """,
-        (int(chat_id),),
+        (*DIGEST_CATEGORIES, int(chat_id)),
     ).fetchone()
 
 
@@ -156,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--chat-id",
         type=int,
         required=True,
-        help="configured test chat id containing a job_interest result",
+        help="configured test chat id containing a digest-eligible result",
     )
     parser.add_argument(
         "--chat-title",
@@ -196,16 +199,26 @@ async def run(args) -> int:
 
     store = MessageStore(test_db)
     try:
-        row = choose_job_interest(store, args.chat_id)
+        row = choose_digest_message(store, args.chat_id)
         if row is None:
             print(
-                "No successful relevant job_interest message was found for "
+                "No successful relevant digest-eligible message was found for "
                 f"chat_id={args.chat_id} in the source database.",
                 file=sys.stderr,
             )
             return 2
 
-        chat_id, message_id, analyzed_at, date_utc, text, message_url, title, username = row
+        (
+            chat_id,
+            message_id,
+            analyzed_at,
+            date_utc,
+            text,
+            message_url,
+            title,
+            username,
+            category,
+        ) = row
         if args.chat_title is not None or args.chat_username is not None:
             store._conn.execute(
                 """
@@ -276,7 +289,7 @@ async def run(args) -> int:
         )
         expected_quote = escape_html(truncate_quote(text))
         checks = {
-            "category": "job_interest" in combined,
+            "category": str(category) in combined,
             "chat title": bool(title or username)
             and escape_html(display) in combined,
             "message link": bool(expected_link) and expected_link in combined,

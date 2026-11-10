@@ -19,12 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional, Sequence, Tuple
 
-from ..classifier import (
-    COMPANY_CONTACT_SEARCH,
-    JOB_INTEREST,
-    RECRUITMENT_OFFER,
-    REFERRAL_OFFER,
-)
 from .notifications import (
     MOSCOW_TZ,
     AlertBotClient,
@@ -38,15 +32,13 @@ from .notifications import (
     send_html_message,
     truncate_quote,
 )
+from .routing import DIGEST_CATEGORIES
 
 logger = logging.getLogger(__name__)
 
-DIGEST_CATEGORIES: Tuple[str, ...] = (
-    JOB_INTEREST,
-    REFERRAL_OFFER,
-    RECRUITMENT_OFFER,
-    COMPANY_CONTACT_SEARCH,
-)
+# The digest uses the shared routing allow-list: only referral-related
+# ambiguous messages. Job offers, recruitment, park ads, company-person searches
+# and payout questions are never included.
 
 SLOT_HOURS: Tuple[int, ...] = (15, 23)
 DEFAULT_DIGEST_MAX_CHARS = 4000

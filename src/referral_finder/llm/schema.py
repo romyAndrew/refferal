@@ -11,10 +11,12 @@ Relationship between ``relevant`` and ``category`` (enforced by
 ``category``              ``relevant``
 ========================= ===========
 referral_request          True
+referral_inquiry          True
 job_interest              True
 referral_offer            True
 recruitment_offer         True
 company_contact_search    True
+payout_status_inquiry     False
 irrelevant                False
 uncertain                 None (abstain)
 ========================= ===========
@@ -27,6 +29,10 @@ must not be presented as the (calibrated) probability of a correct answer.
 employee or acquaintance connected to a company/service without asking for a
 job or a referral link. It is stored and reported separately and must not be
 treated as a confirmed lead.
+
+``referral_inquiry`` is a weak referral-topic signal (digest only).
+``payout_status_inquiry`` records questions about payout timing/status; it is
+never a lead (``relevant=False``) and must never be notified.
 """
 
 from __future__ import annotations
@@ -39,7 +45,9 @@ from ..classifier import (
     COMPANY_CONTACT_SEARCH,
     IRRELEVANT,
     JOB_INTEREST,
+    PAYOUT_STATUS_INQUIRY,
     RECRUITMENT_OFFER,
+    REFERRAL_INQUIRY,
     REFERRAL_OFFER,
     REFERRAL_REQUEST,
     UNCERTAIN,
@@ -47,6 +55,7 @@ from ..classifier import (
 
 RELEVANT_CATEGORIES = (
     REFERRAL_REQUEST,
+    REFERRAL_INQUIRY,
     JOB_INTEREST,
     REFERRAL_OFFER,
     RECRUITMENT_OFFER,

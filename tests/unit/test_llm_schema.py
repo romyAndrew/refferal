@@ -54,10 +54,48 @@ def test_confidence_is_normalised_to_float():
 
 def test_expected_relevant_mapping():
     assert expected_relevant("referral_request") is True
+    assert expected_relevant("referral_inquiry") is True
     assert expected_relevant("recruitment_offer") is True
     assert expected_relevant("company_contact_search") is True
+    assert expected_relevant("payout_status_inquiry") is False
     assert expected_relevant("irrelevant") is False
     assert expected_relevant("uncertain") is None
+
+
+def test_payout_status_inquiry_is_valid_but_never_relevant():
+    result = validate_analysis(
+        {
+            "category": "payout_status_inquiry",
+            "relevant": False,
+            "confidence": 0.9,
+            "explanation": "спрашивает, когда придут выплаты",
+        }
+    )
+    assert result.category == "payout_status_inquiry"
+    assert result.relevant is False
+
+    with pytest.raises(ValidationError):
+        validate_analysis(
+            {
+                "category": "payout_status_inquiry",
+                "relevant": True,
+                "confidence": 0.9,
+                "explanation": "",
+            }
+        )
+
+
+def test_referral_inquiry_is_valid_and_relevant():
+    result = validate_analysis(
+        {
+            "category": "referral_inquiry",
+            "relevant": True,
+            "confidence": 0.4,
+            "explanation": "возможно, интересуется реферальной ссылкой",
+        }
+    )
+    assert result.category == "referral_inquiry"
+    assert result.relevant is True
 
 
 def test_company_contact_search_is_valid_and_relevant():

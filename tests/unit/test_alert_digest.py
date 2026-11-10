@@ -8,7 +8,9 @@ from referral_finder.classifier import (
     COMPANY_CONTACT_SEARCH,
     IRRELEVANT,
     JOB_INTEREST,
+    PAYOUT_STATUS_INQUIRY,
     RECRUITMENT_OFFER,
+    REFERRAL_INQUIRY,
     REFERRAL_OFFER,
     REFERRAL_REQUEST,
     UNCERTAIN,
@@ -140,7 +142,7 @@ def pending_ids(store, lower, upper):
     ]
 
 
-async def test_digest_includes_only_allowed_relevant_categories_with_details(
+async def test_digest_includes_only_referral_ambiguous_categories_with_details(
     tmp_path,
 ):
     store = MessageStore(tmp_path / "m.db")
@@ -150,43 +152,49 @@ async def test_digest_includes_only_allowed_relevant_categories_with_details(
         client = FakeDigestClient()
         worker = make_worker(store, client, clock)
 
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=SLOT_A_START)
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=SLOT_A_START)
         seed_analysis(store, 2, REFERRAL_OFFER, analyzed_at=msk(23, 10))
-        seed_analysis(store, 3, RECRUITMENT_OFFER, analyzed_at=msk(23, 11))
-        seed_analysis(store, 4, COMPANY_CONTACT_SEARCH, analyzed_at=msk(23, 12))
-        seed_analysis(store, 5, REFERRAL_REQUEST, analyzed_at=msk(23, 5))
+        seed_analysis(store, 3, JOB_INTEREST, analyzed_at=msk(23, 11))
+        seed_analysis(store, 4, RECRUITMENT_OFFER, analyzed_at=msk(23, 12))
+        seed_analysis(store, 5, COMPANY_CONTACT_SEARCH, analyzed_at=msk(23, 13))
+        seed_analysis(store, 6, REFERRAL_REQUEST, analyzed_at=msk(23, 5))
         seed_analysis(
-            store, 6, IRRELEVANT, relevant=False, analyzed_at=msk(23, 6)
+            store, 7, IRRELEVANT, relevant=False, analyzed_at=msk(23, 6)
         )
         seed_analysis(
-            store, 7, UNCERTAIN, relevant=None, analyzed_at=msk(23, 7)
+            store, 8, UNCERTAIN, relevant=None, analyzed_at=msk(23, 7)
         )
         seed_analysis(
-            store, 8, JOB_INTEREST, status="error", analyzed_at=msk(23, 8)
+            store, 9, JOB_INTEREST, status="error", analyzed_at=msk(23, 8)
         )
         seed_analysis(
-            store, 9, JOB_INTEREST, relevant=False, analyzed_at=msk(23, 9)
+            store, 10, REFERRAL_INQUIRY, relevant=False, analyzed_at=msk(23, 9)
         )
-        seed_analysis(store, 10, JOB_INTEREST, analyzed_at=msk(22, 22, 59))
-        seed_analysis(store, 11, JOB_INTEREST, analyzed_at=SLOT_A_END)
+        seed_analysis(
+            store, 11, PAYOUT_STATUS_INQUIRY, relevant=False, analyzed_at=msk(23, 9)
+        )
+        seed_analysis(store, 12, REFERRAL_INQUIRY, analyzed_at=msk(22, 22, 59))
+        seed_analysis(store, 13, REFERRAL_INQUIRY, analyzed_at=SLOT_A_END)
 
         result = await worker.run_once()
 
         assert result.status == "sent"
-        assert result.messages == 4
+        assert result.messages == 1
         text = all_text(client)
-        for message_id in (1, 2, 3, 4):
-            assert f"https://t.me/testchat/{message_id}" in text
-            assert f"quote text {message_id}" in text
-        for message_id in (5, 6, 7, 8, 9, 10, 11):
+        assert "https://t.me/testchat/1" in text
+        assert "quote text 1" in text
+        for message_id in range(2, 14):
             assert f"https://t.me/testchat/{message_id}" not in text
+        assert REFERRAL_INQUIRY in text
         for category in (
-            JOB_INTEREST,
             REFERRAL_OFFER,
+            JOB_INTEREST,
             RECRUITMENT_OFFER,
             COMPANY_CONTACT_SEARCH,
+            PAYOUT_STATUS_INQUIRY,
+            REFERRAL_REQUEST,
         ):
-            assert category in text
+            assert category not in text
         assert "Тестовый чат" in text
         assert "МСК" in text
         slot = latest_due_slot(SLOT_A_END, after_utc=ACTIVATION)
@@ -205,11 +213,11 @@ async def test_fixed_slots_cover_boundaries_without_gaps_or_repeats(tmp_path):
         client = FakeDigestClient()
         worker = make_worker(store, client, clock)
 
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=SLOT_A_START)
-        seed_analysis(store, 2, JOB_INTEREST, analyzed_at=msk(22, 23, 30))
-        seed_analysis(store, 3, JOB_INTEREST, analyzed_at=SLOT_B_START)
-        seed_analysis(store, 4, JOB_INTEREST, analyzed_at=msk(23, 15, 30))
-        seed_analysis(store, 5, JOB_INTEREST, analyzed_at=SLOT_B_END)
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=SLOT_A_START)
+        seed_analysis(store, 2, REFERRAL_INQUIRY, analyzed_at=msk(22, 23, 30))
+        seed_analysis(store, 3, REFERRAL_INQUIRY, analyzed_at=SLOT_B_START)
+        seed_analysis(store, 4, REFERRAL_INQUIRY, analyzed_at=msk(23, 15, 30))
+        seed_analysis(store, 5, REFERRAL_INQUIRY, analyzed_at=SLOT_B_END)
 
         first = await worker.run_once()
         first_text = all_text(client)
@@ -250,7 +258,7 @@ async def test_no_digest_before_fixed_slot(tmp_path):
         clock = Clock(msk(23, 14, 59))
         client = FakeDigestClient()
         worker = make_worker(store, client, clock)
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=msk(23, 10))
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=msk(23, 10))
 
         assert (await worker.run_once()).status == "not_due"
         assert client.messages == []
@@ -289,7 +297,7 @@ async def test_restart_does_not_resend_delivered_slot(tmp_path):
         clock = Clock(SLOT_A_END)
         client = FakeDigestClient()
         first = make_worker(store, client, clock)
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=msk(23, 10))
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=msk(23, 10))
 
         assert (await first.run_once()).status == "sent"
         assert len(client.messages) == 1
@@ -298,7 +306,7 @@ async def test_restart_does_not_resend_delivered_slot(tmp_path):
         assert (await restarted.run_once()).status == "not_due"
         assert len(client.messages) == 1
 
-        seed_analysis(store, 2, JOB_INTEREST, analyzed_at=msk(23, 18))
+        seed_analysis(store, 2, REFERRAL_INQUIRY, analyzed_at=msk(23, 18))
         clock.now = SLOT_B_END
         assert (await restarted.run_once()).status == "sent"
         assert "https://t.me/testchat/2" in client.messages[-1]
@@ -314,8 +322,8 @@ async def test_bot_api_error_keeps_slot_and_items_for_retry(tmp_path):
         clock = Clock(SLOT_A_END)
         client = FakeDigestClient(fail_calls={1})
         worker = make_worker(store, client, clock)
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=msk(23, 10))
-        seed_analysis(store, 2, RECRUITMENT_OFFER, analyzed_at=msk(23, 11))
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=msk(23, 10))
+        seed_analysis(store, 2, REFERRAL_INQUIRY, analyzed_at=msk(23, 11))
 
         failed = await worker.run_once()
         assert failed.status == "failed"
@@ -350,7 +358,7 @@ async def test_failed_slot_is_retried_after_clock_moves_to_a_newer_slot(
         clock = Clock(SLOT_A_END)
         client = FakeDigestClient(fail_calls={1})
         worker = make_worker(store, client, clock)
-        seed_analysis(store, 1, JOB_INTEREST, analyzed_at=msk(23, 10))
+        seed_analysis(store, 1, REFERRAL_INQUIRY, analyzed_at=msk(23, 10))
 
         failed = await worker.run_once()
         assert failed.status == "failed"
@@ -381,7 +389,7 @@ async def test_large_digest_parts_and_partial_failure_tracking(tmp_path):
             seed_analysis(
                 store,
                 message_id,
-                JOB_INTEREST,
+                REFERRAL_INQUIRY,
                 analyzed_at=msk(23, message_id),
             )
 
@@ -440,7 +448,7 @@ async def test_private_chat_digest_still_has_safe_link_and_quote(tmp_path):
                 ai_analysis_row(
                     CHAT,
                     1,
-                    AnalysisResult(JOB_INTEREST, True, 0.9, "test"),
+                    AnalysisResult(REFERRAL_INQUIRY, True, 0.9, "test"),
                     provider=PROVIDER,
                     model=MODEL,
                     prompt_version=PROMPT_VERSION,

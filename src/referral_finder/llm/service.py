@@ -34,6 +34,7 @@ from .base import (
     LLMServerError,
     LLMTimeoutError,
 )
+from .routing import ROUTE_INSTANT, route_analysis
 from .schema import (
     STATUS_ERROR,
     STATUS_INVALID,
@@ -281,11 +282,7 @@ class MessageAnalysisService:
             **self._provider_meta(),
         )
         pending = None
-        if (
-            self._notification_pending
-            and result.category == REFERRAL_REQUEST
-            and result.relevant is True
-        ):
+        if self._notification_pending and route_analysis(result) == ROUTE_INSTANT:
             pending = (chat_id, message_id, REFERRAL_REQUEST, now)
         try:
             if pending is None:
