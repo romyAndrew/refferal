@@ -1,0 +1,14 @@
+# Rebuilds the dashboard every hour (and once shortly after boot), so the page
+# always shows the data collected so far today. Change OnCalendar to
+# "*-*-* 07:10:00" for a once-a-day morning report.
+[Unit]
+Description=Hourly Telegram Referral Finder analytics dashboard
+
+[Timer]
+OnCalendar=*-*-* *:07:00
+OnBootSec=5min
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
