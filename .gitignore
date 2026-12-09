@@ -45,3 +45,6 @@ __pycache__/
 # --- Generated reports (contain business data) ---------------------------
 /reports/
 *.dashboard.html
+
+# real-data analysis: intermediate numbers (rebuild with analysis/facts.py)
+analysis/facts.json
