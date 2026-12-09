@@ -916,6 +916,15 @@ class MessageStore:
             parent.mkdir(parents=True, exist_ok=True)
         self._closed = False
         self._conn = sqlite3.connect(str(self._db_path))
+        try:
+            self._init_schema()
+        except BaseException:
+            # A corrupt/foreign file must not leak the open connection.
+            self._conn.close()
+            self._closed = True
+            raise
+
+    def _init_schema(self) -> None:
         self._conn.execute(_SCHEMA)
         # Migrate the message table (add missing columns) and create the
         # checkpoint table on existing databases too (no data loss).

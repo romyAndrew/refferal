@@ -35,7 +35,7 @@ from typing import Tuple
 
 # Active classifier version. Bump this whenever rules change; the store keeps
 # one result per (chat_id, message_id, classifier_version).
-CLASSIFIER_VERSION = "rules-2026.11"
+CLASSIFIER_VERSION = "rules-2026.12"
 
 REFERRAL_REQUEST = "referral_request"
 JOB_INTEREST = "job_interest"
@@ -148,31 +148,38 @@ def normalize(text: str) -> str:
 
 # --- recognition fragments -----------------------------------------------
 
+# Word-boundary note: short stems and cues are anchored with ``(?<!\w)`` /
+# ``(?!\w)`` so they cannot fire inside unrelated words ("p*refer*ably",
+# "при*вело*", "до*мой*", "w*here*", "*кин*о", "воз*можно*", "при*был*ь").
+# Long, distinctive stems (курьер, доставк, реферал, оформл, подключ...) stay
+# unanchored on purpose so compounds such as "велокурьер" keep matching.
 _REFERRAL = (
     r"(?:реферал\w*|рефк\w*|реф[-\s]?код\w*|пригласительн\w*|инвайт\w*|"
-    r"refer\w*|refk\w*|\bref\b|invite\w*)"
+    r"(?<!\w)refer\w*|refk\w*|\bref\b|invite\w*)"
 )
 _JOB = (
-    r"(?:курьер\w*|курер\w*|доставк\w*|пеш(?:ий|ем|ком|еход\w*)|вело\w*|"
+    r"(?:курьер\w*|курер\w*|доставк\w*|пеш(?:ий|ем|ком|еход\w*)|(?<!\w)вело(?!сь(?!\w))\w+|"
     r"самокат\w*|водител\w*|развоз\w*|courier\w*|kuryer\w*|kurier\w*|"
     r"dostavk\w*|deliver\w*)"
 )
-_WORK = r"(?:работ\w*|подработ\w*|job|work)"
+_WORK = r"(?:работ\w*|подработ\w*|(?<!\w)job|(?<!\w)work)"
 # Domains that are specific to the target task (used to split irrelevant vs
 # uncertain when no rule matched).
 _TARGET = r"(?:" + _REFERRAL + r"|" + _JOB + r")"
 
 _REQUEST_CUE = (
-    r"(?:дай(?:те)?|дад\w*|скин\w*|кин\w*|поделись|поделит\w*|"
+    r"(?<!\w)(?:(?:пере)?дай(?:те)?|(?:пере)?дад\w*|скин\w*|"
+    r"(?:под|за|пере|до)?кин(?:ь|ьте|ут\w*|у|ешь|ет|ете|ул\w*)(?!\w)|поделись|поделит\w*|"
     r"можешь|может\w*|можно|нужен|нужна|ищу|где\s+взять|"
     r"где\s+найти|где\s+получить|как\s+получить|как\s+взять|подскаж\w*|"
     r"кто\s+даст|есть\s+у\s+кого|хочу|need|want|give|send|share|"
-    r"looking\s+for|where\s+to\s+get|how\s+to\s+get|\bdai\b|\bskin\b|"
-    r"\bpodelis\b|gde\s+vzyat|kak\s+poluchit|podskazh\w*)"
+    r"looking\s+for|where\s+to\s+get|how\s+to\s+get|dai\b|skin\b|"
+    r"podelis\b|gde\s+vzyat|kak\s+poluchit|podskazh\w*)"
 )
 _OFFER_CUE = (
-    r"(?:вот|держи|моя|мой|дам|делюсь|поделюсь|оформл\w*|подключ\w*|"
-    r"регистрируй\w*|присоединяй\w*|приглаша\w*|используй|here|take|use|join|"
+    r"(?:(?<!\w)(?:вот|держи(?:те)?|мо[йя]|(?:от|раз|пере|про)?дам|here|use)(?!\w)|"
+    r"(?<!\w)(?:делюсь|поделюсь|take\w*|join\w*)|"
+    r"оформл\w*|подключ\w*|регистрируй\w*|присоединяй\w*|приглаша\w*|используй|"
     r"\bvot\b|\bderzhi\b|\bdam\b|\bmoya\b|podklyuch\w*|oforml\w*)"
 )
 _RECRUIT_CUE = (
@@ -184,7 +191,7 @@ _SEEK_CUE = (
     r"как\s+устроиться|как\s+попасть|как\s+начать|возьмут|берут|"
     r"условия|какие\s+условия|сколько\s+платят|какая\s+оплата|"
     r"сколько\s+зарабатыва\w*|график|"
-    r"looking\s+for|want|need|interested|how\s+to\s+apply|"
+    r"looking\s+for|(?<!\w)want|(?<!\w)need|interested|how\s+to\s+apply|"
     r"\bishu\b|\bhochu\b|nuzhna|kak\s+ustroitsya)"
 )
 
@@ -239,8 +246,8 @@ RULES: Tuple[Rule, ...] = (
         "context.past_experience",
         IRRELEVANT,
         3.0,
-        r"(?:уже|раньше|вчера|оформил\w*|оформился|работаю|получил|"
-        r"зарегистрировался|был\w*|already|used\s+to)"
+        r"(?:(?<!\w)уже|раньше|вчера|оформил\w*|оформился|работаю|получил|"
+        r"зарегистрировался|(?<!\w)был\w*|already|used\s+to)"
         rf".{{0,25}}(?:по\s+(?:ссылке|{_REFERRAL})|{_JOB}|{_WORK})",
     ),
     _rule(
