@@ -334,6 +334,40 @@ On Windows the same report is built by `scripts\dashboard.ps1`; schedule it with
 `scripts\register_dashboard_task.ps1` (hourly) or
 `scripts\register_dashboard_task.ps1 -DailyAt 07:10`.
 
+## Health check and morning summary
+
+`python -m referral_finder.health` runs independently of the main service, so it
+also notices when that service is down. Every 15 minutes it reports to the alert
+chat when no message was stored for `HEALTH_SILENCE_HOURS` (3 h), the daily LLM
+budget is used up, AI analysis is stuck for `HEALTH_AI_STALL_MINUTES` (15 min),
+or alerts cannot be delivered; it says so again every 6 h while the problem
+lasts and once more when it is resolved. `--summary` sends yesterday's numbers
+at 09:00 Moscow time. The owner's test chats (`TEST_CHATS`) are left out.
+
+```bash
+for unit in health summary; do
+  sudo install -m 0644 /opt/referral-finder/deploy/referral-finder-$unit.service /etc/systemd/system/
+  sudo install -m 0644 /opt/referral-finder/deploy/referral-finder-$unit.timer /etc/systemd/system/
+done
+sudo systemctl daemon-reload
+sudo systemctl enable --now referral-finder-health.timer referral-finder-summary.timer
+sudo -u referral /opt/referral-finder/.venv/bin/python -m referral_finder.health \
+    --db /var/lib/referral-finder/messages.db --dry-run      # see what it would send
+```
+
+## Restarts and retention
+
+The main unit never gives up restarting (`StartLimitIntervalSec=0`) and backs
+off up to 5 minutes (`RestartSteps`, systemd 254+; older versions use the fixed
+`RestartSec`). A lost Telegram connection is handled inside the program, so
+systemd only restarts after a crash. Re-install the unit after an upgrade:
+`sudo install -m 0644 deploy/referral-finder.service /etc/systemd/system/ && sudo systemctl daemon-reload`.
+
+Messages older than `RETENTION_DAYS` (50) lose their text and author data in the
+database automatically. Backups taken earlier still contain it until the
+rotation deletes them (14 daily + 8 weekly copies by default, so up to about
+8 weeks); lower `--keep-weekly` in the backup unit if that is too long.
+
 ## Timezone, digest, and scheduling
 
 - Digest slots are fixed at 15:00 and 23:00 `Europe/Moscow` by

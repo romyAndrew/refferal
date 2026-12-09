@@ -10,7 +10,6 @@ from referral_finder.classifier import (
     CLASSIFIER_VERSION,
     COMPANY_CONTACT_SEARCH,
     IRRELEVANT,
-    JOB_INTEREST,
     RECRUITMENT_OFFER,
     REFERRAL_OFFER,
     REFERRAL_REQUEST,

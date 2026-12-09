@@ -1,0 +1,9 @@
+[Unit]
+Description=Telegram Referral Finder daily summary at 09:00 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Europe/Moscow
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -39,6 +39,10 @@ class LLMTimeoutError(LLMError):
     """The provider did not answer within the configured timeout."""
 
 
+class LLMConnectionError(LLMError):
+    """The provider could not be reached (DNS, refused/reset connection, TLS)."""
+
+
 class LLMRateLimitError(LLMError):
     """The provider reported a rate limit (HTTP 429)."""
 

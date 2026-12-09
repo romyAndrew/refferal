@@ -1,6 +1,5 @@
 """Offline tests for fixed Moscow-time AI-result digests (no network)."""
 
-import asyncio
 import sqlite3
 from datetime import datetime
 
@@ -18,7 +17,6 @@ from referral_finder.classifier import (
 from referral_finder.llm.digest import (
     DIGEST_CATEGORIES,
     AlertDigestWorker,
-    build_digest_parts,
     latest_due_slot,
     next_due_slot,
 )

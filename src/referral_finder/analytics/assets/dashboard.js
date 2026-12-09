@@ -401,12 +401,14 @@
       el("div", { "class": "empty" }, $("kpis"), "В базе пока нет сообщений. Дашборд заполнится после первого дня сбора.");
       return;
     }
-    $("period-caption").textContent = "Период: " + dayLong(r.start) + " — " + dayLong(r.end) + " (" + r.len + " дн., МСК)";
+    var excluded = D.overview.excluded_test_chats || 0;
+    $("period-caption").textContent = "Период: " + dayLong(r.start) + " — " + dayLong(r.end) + " (" + r.len + " дн., МСК)" +
+      (excluded ? " · тестовые чаты исключены: " + excluded : "");
     var days = daysOf(r), dmap = byDay(D.daily);
     var cur = D.daily.filter(function (x) { return inR(r, x.day); });
     var prev = r.hasPrev ? D.daily.filter(function (x) { return inPrev(r, x.day); }) : [];
     var T = {}; ["messages", "prefilter_checked", "prefilter_passed", "sent_to_ai", "ai_ok", "ai_failed", "relevant", "leads",
-      "digest_items", "alerts_sent", "alerts_failed", "alerts_pending"].forEach(function (k) { T[k] = sum(cur, k); });
+      "digest_items", "alerts_sent", "alerts_failed", "alerts_pending", "alerts_suppressed"].forEach(function (k) { T[k] = sum(cur, k); });
     var P = { leads: sum(prev, "leads"), messages: sum(prev, "messages") };
 
     var api = D.api.filter(function (x) { return inR(r, x.day); });
@@ -441,8 +443,10 @@
       note: num(T.prefilter_passed) + " из " + num(T.prefilter_checked) + " проверенных" });
     tile(k, { label: "Запросов к ИИ на один лид", value: T.leads ? NF1.format((apiUsed || T.sent_to_ai) / T.leads) : "—",
       note: apiUsed ? num(apiUsed) + " HTTP-запросов за период" : "по числу отправленных в ИИ сообщений" });
-    tile(k, { label: "Алертов доставлено", value: pct(T.leads ? T.alerts_sent / T.leads : null),
-      note: num(T.alerts_sent) + " отправлено · " + num(T.alerts_failed) + " с ошибкой · " + num(T.alerts_pending) + " в очереди" });
+    var alertable = T.leads - T.alerts_suppressed;
+    tile(k, { label: "Алертов доставлено", value: pct(alertable > 0 ? T.alerts_sent / alertable : null),
+      note: num(T.alerts_sent) + " отправлено · " + num(T.alerts_failed) + " с ошибкой · " + num(T.alerts_pending) +
+        " в очереди · " + num(T.alerts_suppressed) + " повторов склеено" });
     tile(k, { label: "Задержка алерта (медиана)", value: duration(quantile(proc, 0.5)),
       note: "90% быстрее " + duration(quantile(proc, 0.9)) + " · от сообщения: " + duration(quantile(react, 0.5)) });
     tile(k, { label: "Уникальных авторов лидов", value: num(uniqueCount),

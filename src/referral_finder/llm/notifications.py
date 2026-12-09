@@ -43,7 +43,16 @@ _MAX_ERROR_DETAIL_CHARS = 300
 
 
 class NotificationError(RuntimeError):
-    """Bot API failure with a safe, non-secret root-cause description."""
+    """Bot API failure with a safe, non-secret root-cause description.
+
+    ``transient`` marks failures that say nothing about the alert itself
+    (no network, timeout, HTTP 429/5xx): they are retried without using up the
+    attempt cap, for up to :data:`DEFAULT_ALERT_RETRY_WINDOW_SECONDS`.
+    """
+
+    def __init__(self, message: str = "", *, transient: bool = False):
+        super().__init__(message)
+        self.transient = bool(transient)
 
 
 class NotificationConfigError(NotificationError):
@@ -122,13 +131,14 @@ class UrllibBotApiTransport:
             reason = getattr(exc, "reason", None)
             reason_name = type(reason).__name__ if reason is not None else type(exc).__name__
             raise NotificationError(
-                f"Bot API connection failed ({type(exc).__name__}: {reason_name})"
+                f"Bot API connection failed ({type(exc).__name__}: {reason_name})",
+                transient=True,
             ) from None
         except TimeoutError:
-            raise NotificationError("Bot API connection timed out") from None
+            raise NotificationError("Bot API connection timed out", transient=True) from None
         except OSError as exc:
             raise NotificationError(
-                f"Bot API connection failed ({type(exc).__name__})"
+                f"Bot API connection failed ({type(exc).__name__})", transient=True
             ) from None
         except Exception as exc:
             raise NotificationError(
@@ -225,7 +235,9 @@ class AlertBotClient:
             )
         except NotificationError as exc:
             # The transport already produced a safe, specific explanation.
-            raise NotificationError(self._sanitize(str(exc))) from None
+            raise NotificationError(
+                self._sanitize(str(exc)), transient=getattr(exc, "transient", False)
+            ) from None
         except Exception as exc:
             raise NotificationError(
                 self._sanitize(
@@ -239,7 +251,8 @@ class AlertBotClient:
             message = f"Bot API {method} failed with HTTP {response.status}"
             if description:
                 message = f"{message}: {description}"
-            raise NotificationError(self._sanitize(message))
+            transient = response.status == 429 or response.status >= 500
+            raise NotificationError(self._sanitize(message), transient=transient)
 
         try:
             data = json.loads(response.body.decode("utf-8"))
@@ -330,7 +343,57 @@ def html_link(url: Optional[str], label: str) -> str:
     return f'<a href="{html.escape(url, quote=True)}">{escape_html(label)}</a>'
 
 
-def format_referral_request_alert(metadata: Dict[str, Any]) -> str:
+def _age_text(seconds: int) -> str:
+    if seconds < 90:
+        return "только что"
+    if seconds < 5400:
+        return f"{round(seconds / 60)} мин назад"
+    if seconds < 172800:
+        return f"{round(seconds / 3600)} ч назад"
+    return f"{round(seconds / 86400)} дн назад"
+
+
+# Alerts about messages older than this get an explicit "old message" mark
+# (history caught up after downtime or the startup snapshot).
+STALE_ALERT_SECONDS = 3600
+
+
+def format_message_time(date_utc: Optional[int], now_utc: Optional[int] = None) -> str:
+    """``"14:05 МСК, 3 мин назад"``; date added when not today; stale marked."""
+    if not date_utc:
+        return "время неизвестно"
+    now = int(time.time() if now_utc is None else now_utc)
+    moment = datetime.fromtimestamp(int(date_utc), MOSCOW_TZ)
+    today = datetime.fromtimestamp(now, MOSCOW_TZ).date()
+    stamp = moment.strftime("%H:%M") if moment.date() == today else moment.strftime("%d.%m %H:%M")
+    age = max(0, now - int(date_utc))
+    text = f"{stamp} МСК, {_age_text(age)}"
+    if age >= STALE_ALERT_SECONDS:
+        text += " — старое сообщение"
+    return text
+
+
+def author_text(metadata: Dict[str, Any]) -> str:
+    """``@username (Имя)`` / ``Имя`` / ``скрыт``; HTML-escaped."""
+    kind = metadata.get("sender_kind")
+    username = metadata.get("sender_username")
+    name = metadata.get("sender_display_name") or " ".join(
+        part for part in (metadata.get("sender_first_name"), metadata.get("sender_last_name")) if part
+    )
+    if kind == "anonymous" and not username:
+        return "анонимный администратор"
+    parts = []
+    if username:
+        handle = str(username).lstrip("@")
+        parts.append(f'<a href="https://t.me/{html.escape(handle, quote=True)}">@{escape_html(handle)}</a>')
+    if name:
+        parts.append(f"({escape_html(name)})" if parts else escape_html(name))
+    return " ".join(parts) if parts else "скрыт"
+
+
+def format_referral_request_alert(
+    metadata: Dict[str, Any], now_utc: Optional[int] = None
+) -> str:
     """Build the urgent referral alert from real source metadata (HTML)."""
     chat_title = escape_html(chat_display_name(metadata))
     chat_link = chat_link_from_metadata(
@@ -344,6 +407,8 @@ def format_referral_request_alert(metadata: Dict[str, Any]) -> str:
             "",
             "Категория: <code>referral_request</code>",
             f"Чат: {chat_title}",
+            f"Автор: {author_text(metadata)}",
+            f"Написано: {escape_html(format_message_time(metadata.get('date_utc'), now_utc))}",
             f"Открыть чат: {html_link(chat_link, 'открыть чат')}",
             f"Открыть сообщение: {html_link(message_link, 'открыть сообщение')}",
             "",
@@ -366,6 +431,12 @@ async def send_html_message(client, text: str) -> None:
 
 DEFAULT_ALERT_MAX_ATTEMPTS = 3
 DEFAULT_ALERT_RETRY_INTERVAL_SECONDS = 60
+# Failed alerts are retried for this long after the first failure. Transient
+# failures (network, 429, 5xx) do not count toward the attempt cap, so a
+# multi-hour outage still delivers the alert once the connection is back.
+DEFAULT_ALERT_RETRY_WINDOW_SECONDS = 24 * 3600
+# One person asking in several chats within this window gets one alert.
+DEFAULT_ALERT_DEDUP_WINDOW_SECONDS = 24 * 3600
 
 
 class AlertNotifier:
@@ -385,6 +456,9 @@ class AlertNotifier:
         clock: Optional[Callable[[], int]] = None,
         max_attempts: int = DEFAULT_ALERT_MAX_ATTEMPTS,
         retry_interval_seconds: int = DEFAULT_ALERT_RETRY_INTERVAL_SECONDS,
+        retry_window_seconds: int = DEFAULT_ALERT_RETRY_WINDOW_SECONDS,
+        test_chats=None,
+        dedup_window_seconds: int = DEFAULT_ALERT_DEDUP_WINDOW_SECONDS,
     ):
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -395,6 +469,9 @@ class AlertNotifier:
         self._clock = clock or (lambda: int(time.time()))
         self._max_attempts = int(max_attempts)
         self._retry_interval_seconds = int(retry_interval_seconds)
+        self._retry_window_seconds = int(retry_window_seconds)
+        self._test_chats = test_chats
+        self._dedup_window_seconds = int(dedup_window_seconds)
 
     def _error_detail(self, exc: BaseException) -> str:
         safe = getattr(self._client, "safe_error_detail", None)
@@ -405,16 +482,18 @@ class AlertNotifier:
     async def _send_and_record(
         self, chat_id: int, message_id: int, metadata: Dict[str, Any]
     ) -> bool:
-        text = format_referral_request_alert(metadata)
+        text = format_referral_request_alert(metadata, now_utc=self._clock())
         try:
             await send_html_message(self._client, text)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             error = self._error_detail(exc)
+            transient = bool(getattr(exc, "transient", False))
             logger.warning(
-                "Alert notification failed (%s); classification is unaffected.",
+                "Alert notification failed (%s%s); classification is unaffected.",
                 error,
+                ", will retry" if transient else "",
             )
             try:
                 self._store.mark_notification_failed(
@@ -423,6 +502,7 @@ class AlertNotifier:
                     REFERRAL_REQUEST,
                     error,
                     failed_at_utc=self._clock(),
+                    count_attempt=not transient,
                 )
             except Exception:
                 logger.exception("Failed to store alert notification failure")
@@ -464,7 +544,36 @@ class AlertNotifier:
             metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
         except Exception:
             metadata = {}
+        if self._is_repeat_author(chat_id, metadata):
+            try:
+                self._store.mark_notification_suppressed(
+                    chat_id, message_id, REFERRAL_REQUEST, at_utc=self._clock()
+                )
+            except Exception:
+                logger.exception("Failed to store a suppressed alert")
+            logger.info("Alert suppressed: the same author was alerted recently.")
+            return False
         return await self._send_and_record(chat_id, message_id, metadata)
+
+    def _is_repeat_author(self, chat_id: int, metadata: Dict[str, Any]) -> bool:
+        """Same person already alerted within the dedup window (test chats exempt)."""
+        if self._dedup_window_seconds <= 0:
+            return False
+        sender_id = metadata.get("sender_id")
+        if sender_id is None or metadata.get("sender_kind") in ("anonymous", "channel", "chat"):
+            return False
+        if self._test_chats is not None and self._test_chats.matches(
+            chat_id, metadata.get("chat_title")
+        ):
+            return False  # the owner tests alerts there and must get every one
+        finder = getattr(self._store, "sender_alerted_since", None)
+        if not callable(finder):
+            return False
+        try:
+            return finder(sender_id, int(self._clock()) - self._dedup_window_seconds)
+        except Exception:
+            logger.exception("Failed to check recent alerts for the author")
+            return False
 
     async def retry_failed(self, *, limit: int = 25) -> int:
         """Retry durable failed alerts that are due and below the attempt cap.
@@ -477,7 +586,10 @@ class AlertNotifier:
         cutoff = now - self._retry_interval_seconds
         try:
             rows = self._store.list_failed_notifications(
-                cutoff, self._max_attempts, limit
+                cutoff,
+                self._max_attempts,
+                limit,
+                created_after_utc=now - self._retry_window_seconds,
             )
         except Exception:
             logger.exception("Failed to read pending alert notifications")

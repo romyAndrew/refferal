@@ -3,7 +3,11 @@
 Implements the documented DeepSeek chat-completions call behind an injectable
 HTTP transport, so tests can exercise request building, headers, error mapping,
 retries and JSON parsing without any DNS or network access. The default
-transport uses the standard-library :mod:`urllib` (no extra dependency).
+transport keeps one HTTPS connection per worker thread open between requests
+(standard-library :mod:`http.client`, no extra dependency), so a request does
+not pay for a new TCP + TLS handshake to a distant server each time. When a
+proxy is configured in the environment the :mod:`urllib` transport is used
+instead, because it honours ``HTTPS_PROXY``.
 
 Privacy: the adapter only ever sends the already-scrubbed message text and the
 configured search criteria. It never receives or forwards Telegram identifiers
@@ -13,10 +17,14 @@ or source links. Logs never contain the text, the API key, or message content.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import socket
+import ssl
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Tuple
@@ -24,6 +32,7 @@ from typing import Callable, Optional, Protocol, Tuple
 from .base import (
     LLMBudgetExceededError,
     LLMConfigError,
+    LLMConnectionError,
     LLMError,
     LLMRateLimitError,
     LLMRequest,
@@ -89,7 +98,109 @@ class UrllibHttpTransport:
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise LLMTimeoutError("provider request timed out") from exc
-            raise LLMError("provider connection failed") from exc
+            raise LLMConnectionError("provider connection failed") from exc
+
+
+class KeepAliveHttpTransport:
+    """Reuse one connection per worker thread instead of reconnecting.
+
+    ``send`` runs in :func:`asyncio.to_thread`; each worker thread keeps its
+    own ``http.client`` connection, so parallel requests never share a socket.
+    A request that fails on a *reused* connection the server already closed is
+    retried once on a fresh connection; any other failure is mapped to the
+    usual timeout/connection errors.
+    """
+
+    def __init__(self, timeout: float = 30.0):
+        self._timeout = timeout
+        self._local = threading.local()
+        self._ssl_context = ssl.create_default_context()
+        self._all = set()
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close every open connection (all worker threads)."""
+        with self._lock:
+            connections, self._all = self._all, set()
+        for conn in connections:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def send(self, request: HttpRequest) -> HttpResponse:
+        return await asyncio.to_thread(self._send_sync, request)
+
+    def _drop(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            with self._lock:
+                self._all.discard(conn)
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 - closing a broken socket
+                pass
+
+    def _connection(self, scheme: str, host: str, port: Optional[int]):
+        key = (scheme, host, port)
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and getattr(self._local, "key", None) == key:
+            return conn
+        self._drop()
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=self._timeout, context=self._ssl_context
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
+        self._local.conn = conn
+        self._local.key = key
+        with self._lock:
+            self._all.add(conn)
+        return conn
+
+    def _send_sync(self, request: HttpRequest) -> HttpResponse:
+        parts = urllib.parse.urlsplit(request.url)
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        for attempt in (0, 1):
+            conn = self._connection(parts.scheme, parts.hostname or "", parts.port)
+            reused = getattr(conn, "sock", None) is not None
+            try:
+                conn.request(
+                    request.method, path, body=request.body, headers=dict(request.headers)
+                )
+                response = conn.getresponse()
+                body = response.read()
+                if response.will_close:
+                    self._drop()
+                return HttpResponse(int(response.status), body)
+            except (TimeoutError, socket.timeout) as exc:
+                self._drop()
+                raise LLMTimeoutError("provider request timed out") from exc
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                BrokenPipeError,
+            ) as exc:
+                self._drop()
+                if reused and attempt == 0:
+                    continue  # stale keep-alive connection: one fresh retry
+                raise LLMConnectionError("provider connection failed") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                self._drop()
+                raise LLMConnectionError("provider connection failed") from exc
+        raise LLMConnectionError("provider connection failed")  # pragma: no cover
+
+
+def default_transport(timeout: float = 30.0) -> HttpTransport:
+    """Keep-alive transport, or the urllib one when a proxy is configured."""
+    proxies = urllib.request.getproxies()
+    if proxies.get("https") or proxies.get("all"):
+        return UrllibHttpTransport(timeout)
+    return KeepAliveHttpTransport(timeout)
 
 
 class DeepSeekProvider:
@@ -130,7 +241,7 @@ class DeepSeekProvider:
         self._api_key = api_key
         self.model = model
         self._base_url = base_url.rstrip("/")
-        self._transport: HttpTransport = transport or UrllibHttpTransport(timeout)
+        self._transport: HttpTransport = transport or default_transport(timeout)
         self._budget = budget
         self._max_retries = max_retries
         self._max_input_chars = max_input_chars

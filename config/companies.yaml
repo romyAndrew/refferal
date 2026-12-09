@@ -1,10 +1,9 @@
 # Company reference catalog for prefilter and reporting.
 #
-# Only a small, strictly validated YAML subset is supported: full-line comments
-# (#), blank lines, the top-level "version: N" and "companies:" keys, and per
-# company "id:", "canonical:" and "aliases:". Values may be single- or
-# double-quoted. Keep aliases distinctive: avoid bare generic words that would
-# cause mass false positives.
+# Ordinary YAML, validated strictly: top-level "version" (optional) and
+# "companies"; each company has exactly "id", "canonical" and a non-empty
+# "aliases" list. Values are read as plain text. Keep aliases distinctive:
+# avoid bare generic words that would cause mass false positives.
 version: 1
 
 companies:

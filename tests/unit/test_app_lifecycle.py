@@ -319,7 +319,7 @@ async def test_alerts_enabled_starts_and_stops_digest_worker(
         created = {}
 
         class FakeDigestWorker:
-            def __init__(self, store, client):
+            def __init__(self, store, client, **kwargs):
                 created["started"] = False
                 created["stopped"] = False
 

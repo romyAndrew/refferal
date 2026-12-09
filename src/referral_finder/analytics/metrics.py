@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from . import queries
+from ..selftest_chats import SelfTestChats
 from .quality import evaluate_labels, load_labels
 
 DEFAULT_UTC_OFFSET_HOURS = 3  # Moscow, no DST since 2014.
@@ -50,9 +51,12 @@ def collect(
     api_daily_limit: Optional[int] = None,
     demo: bool = False,
     now_utc: Optional[int] = None,
+    test_chats: Optional[SelfTestChats] = None,
 ) -> Dict:
     offset = int(round(utc_offset_hours * 3600))
-    queries.prepare(conn, offset)
+    if test_chats is None:
+        test_chats = SelfTestChats.parse(None)
+    queries.prepare(conn, offset, test_chats.chat_ids_in(conn))
 
     def run(name):
         return queries.run(conn, name)

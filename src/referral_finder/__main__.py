@@ -15,6 +15,7 @@ import asyncio
 import logging
 import signal
 import sys
+import time
 from typing import Callable, Optional, Sequence
 
 from .app import run_application
@@ -42,6 +43,48 @@ async def _run(config: Config) -> None:
     # run_application starts Telegram, then (only after a successful history
     # sync) the AI worker, and shuts both down in a safe order on exit.
     await run_application(config, store=store, runner=runner)
+
+
+# Pauses before reconnecting after the Telegram connection is lost for good
+# (Telethon's own short reconnect attempts already failed). The last value
+# repeats; a run that stayed up for HEALTHY_RUN_SECONDS resets the sequence.
+RECONNECT_BACKOFF = (10.0, 30.0, 60.0, 120.0, 300.0)
+HEALTHY_RUN_SECONDS = 600.0
+# Network-level failures that mean "try again later", not "the setup is wrong".
+_RECONNECTABLE = (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError, EOFError)
+
+
+async def _supervise(
+    config: Config,
+    *,
+    sleep=asyncio.sleep,
+    clock=time.monotonic,
+    backoff=RECONNECT_BACKOFF,
+) -> None:
+    """Run the application and restart it in-process after a lost connection.
+
+    A long internet outage used to end the process (and on Windows nobody
+    restarted it). Now every component is shut down in the usual safe order,
+    the process waits with a growing pause, and starts again: the startup
+    history sync then fills the gap, so no message is lost. The growing pause
+    keeps reconnect attempts (and the history requests that follow them) rare,
+    so an outage never turns into a burst of requests to Telegram.
+    Configuration errors, Ctrl+C and SIGTERM still end the process.
+    """
+    level = 0
+    while True:
+        started = clock()
+        try:
+            await _run(config)
+            reason = "disconnected"
+        except _RECONNECTABLE as exc:
+            reason = type(exc).__name__
+        if clock() - started >= HEALTHY_RUN_SECONDS:
+            level = 0
+        delay = backoff[min(level, len(backoff) - 1)]
+        level += 1
+        logger.warning("Telegram connection lost (%s); reconnecting in %d s.", reason, int(delay))
+        await sleep(delay)
 
 
 def _install_sigterm_handler(callback: Callable[[], None]) -> Callable[[], None]:
@@ -83,7 +126,7 @@ async def _run_with_sigterm(config: Config) -> None:
     stop_requested = False
     task = asyncio.current_task()
     if task is None:  # pragma: no cover - always true inside asyncio.run
-        await _run(config)
+        await _supervise(config)
         return
 
     def request_stop() -> None:
@@ -98,7 +141,7 @@ async def _run_with_sigterm(config: Config) -> None:
 
     remove_handler = _install_sigterm_handler(request_stop)
     try:
-        await _run(config)
+        await _supervise(config)
     except asyncio.CancelledError:
         if not stop_requested:
             raise

@@ -29,6 +29,8 @@ MODULES = [
     "referral_finder.llm.recover_alerts",
     "referral_finder.llm.smoke",
     "referral_finder.analytics",
+    "referral_finder.retention",
+    "referral_finder.health",
 ]
 
 

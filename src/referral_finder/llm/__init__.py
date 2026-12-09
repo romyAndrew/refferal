@@ -11,6 +11,7 @@ from .base import (
     LLMConfigError,
     LLMError,
     LLMProvider,
+    LLMConnectionError,
     LLMRateLimitError,
     LLMRequest,
     LLMResponseError,
@@ -26,12 +27,14 @@ from .deepseek import (
     HttpRequest,
     HttpResponse,
     HttpTransport,
+    KeepAliveHttpTransport,
     UrllibHttpTransport,
 )
 from .prompt import PROMPT_HASH, PROMPT_VERSION, build_messages
 from .report import build_report, format_report
 from .service import (
     STATUS_BUDGET_EXHAUSTED,
+    STATUS_TRANSIENT,
     STATUS_DISABLED,
     STATUS_DUPLICATE,
     STATUS_PREFILTER_SKIPPED,
@@ -69,6 +72,7 @@ __all__ = [
     "LLMConfigError",
     "LLMError",
     "LLMProvider",
+    "LLMConnectionError",
     "LLMRateLimitError",
     "LLMRequest",
     "LLMResponseError",
@@ -79,6 +83,7 @@ __all__ = [
     "PROMPT_VERSION",
     "RELEVANT_CATEGORIES",
     "STATUS_BUDGET_EXHAUSTED",
+    "STATUS_TRANSIENT",
     "STATUS_DISABLED",
     "STATUS_DUPLICATE",
     "STATUS_ERROR",
@@ -89,6 +94,7 @@ __all__ = [
     "STATUS_SAVED",
     "STATUS_STORAGE_ERROR",
     "STATUSES",
+    "KeepAliveHttpTransport",
     "UrllibHttpTransport",
     "ValidationError",
     "ai_analysis_row",

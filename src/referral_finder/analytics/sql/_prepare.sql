@@ -4,7 +4,13 @@
 --   :offset  seconds added to UTC timestamps to get the reporting day
 --            (Moscow = 10800). Telegram timestamps are Unix seconds in UTC.
 
--- One row per text message with its reporting day/hour and origin.
+-- Chats left out of every report: the owner's own test chats (TEST_CHATS).
+-- Python fills it before this script runs; by hand it simply stays empty.
+CREATE TEMP TABLE IF NOT EXISTS excluded_chats (chat_id INTEGER PRIMARY KEY);
+
+-- One row per text message with its reporting day/hour and origin. Messages
+-- anonymised by the retention job (text_purged = 1) still count: only their
+-- text and author were removed.
 CREATE TEMP TABLE text_messages AS
 SELECT m.chat_id, m.message_id, m.date_utc, m.received_at_utc, m.sender_id,
        m.sender_kind,
@@ -14,7 +20,8 @@ SELECT m.chat_id, m.message_id, m.date_utc, m.received_at_utc, m.sender_id,
 FROM messages AS m
 LEFT JOIN ai_bootstrap_item AS b
     ON b.chat_id = m.chat_id AND b.message_id = m.message_id
-WHERE m.text IS NOT NULL;
+WHERE (m.text IS NOT NULL OR m.text_purged = 1)
+  AND m.chat_id NOT IN (SELECT chat_id FROM excluded_chats);
 
 CREATE UNIQUE INDEX temp.tm_key ON text_messages (chat_id, message_id);
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Telegram Referral Finder health check every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+OnBootSec=3min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,8 +1,10 @@
 -- Freshness and totals for the health strip (one row).
 SELECT
     (SELECT COUNT(*) FROM messages)                                  AS messages_total,
-    (SELECT COUNT(*) FROM messages WHERE text IS NOT NULL)           AS text_messages_total,
-    (SELECT COUNT(DISTINCT chat_id) FROM messages)                   AS chats_total,
+    (SELECT COUNT(*) FROM text_messages)                             AS text_messages_total,
+    (SELECT COUNT(DISTINCT chat_id) FROM text_messages)              AS chats_total,
+    (SELECT COUNT(*) FROM excluded_chats)                            AS excluded_test_chats,
+    (SELECT COUNT(*) FROM messages WHERE purged_at_utc IS NOT NULL)  AS anonymised_total,
     (SELECT MIN(date_utc) FROM messages)                             AS first_message_utc,
     (SELECT MAX(date_utc) FROM messages)                             AS last_message_utc,
     (SELECT MAX(received_at_utc) FROM messages)                      AS last_received_utc,

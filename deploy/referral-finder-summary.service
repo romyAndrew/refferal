@@ -1,0 +1,21 @@
+# Morning summary of yesterday (Moscow time), sent by the alert bot.
+[Unit]
+Description=Telegram Referral Finder daily summary
+
+[Service]
+Type=oneshot
+User=referral
+Group=referral
+WorkingDirectory=/opt/referral-finder
+Environment=REFERRAL_FINDER_ENV_FILE=/etc/referral-finder/referral.env
+Environment=PYTHONUTF8=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/referral-finder/.venv/bin/python -m referral_finder.health --summary --db /var/lib/referral-finder/messages.db
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/referral-finder
+SyslogIdentifier=referral-finder-summary

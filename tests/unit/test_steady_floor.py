@@ -5,7 +5,7 @@ every already-processed steady message). These tests pin the cases where a
 naive "high-water mark" would lose messages.
 """
 
-import referral_finder.storage as storage_module
+import referral_finder.storage.ai as storage_module
 from referral_finder.models import IncomingMessage
 from referral_finder.storage import MessageStore
 

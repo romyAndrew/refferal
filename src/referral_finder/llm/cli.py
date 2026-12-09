@@ -166,7 +166,11 @@ async def _run_pipeline(
             if limit is not None and counts["checked"] >= limit:
                 return counts
             counts["checked"] += 1
-            outcome = await service.analyze(chat_id, message_id, text)
+            # A one-shot manual run keeps the original accounting: a provider
+            # outage is recorded as a failed attempt instead of pausing.
+            outcome = await service.analyze(
+                chat_id, message_id, text, count_transient_failure=True
+            )
             _tally(counts, outcome.status)
             if outcome.status == STATUS_BUDGET_EXHAUSTED:
                 # Daily budget reached: stop and leave the rest queued. Nothing

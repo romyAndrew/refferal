@@ -27,10 +27,12 @@ from typing import Optional
 
 from .companies import CompanyCatalogError, load_default_catalog
 from .llm.base import LLMConfigError
-from .llm.bootstrap import BootstrapSteadyWorker
+from .llm.bootstrap import DEFAULT_LLM_CONCURRENCY, BootstrapSteadyWorker
 from .llm.digest import AlertDigestWorker
 from .llm.factory import provider_from_config
 from .llm.notifications import AlertNotifier, alert_client_from_config
+from .retention import RetentionWorker
+from .selftest_chats import SelfTestChats
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +56,22 @@ async def run_application(
     """
     worker = None
     digest_worker = None
+    retention_worker = None
     primary_error: Optional[BaseException] = None
     cleanup_cancel: Optional[asyncio.CancelledError] = None
     try:
         await runner.start()
+        retention_days = int(getattr(config, "retention_days", 0) or 0)
+        if retention_days > 0:
+            try:
+                retention_worker = RetentionWorker(store, retention_days)
+                await retention_worker.start()
+            except Exception as exc:  # noqa: BLE001 - retention must not stop Telegram
+                logger.warning(
+                    "Retention worker initialization failed (%s); continuing without it.",
+                    type(exc).__name__,
+                )
+                retention_worker = None
         if getattr(config, "alerts_enabled", False):
             try:
                 alert_client = alert_client_from_config(config)
@@ -65,6 +79,7 @@ async def run_application(
                     digest_worker = AlertDigestWorker(
                         store,
                         alert_client,
+                        test_chats=SelfTestChats.parse(getattr(config, "test_chats", None)),
                     )
                     await digest_worker.start()
             except Exception as exc:  # noqa: BLE001 - alerts must not stop Telegram
@@ -103,6 +118,13 @@ async def run_application(
         # runner.shutdown(). The nested try/finally guarantees the runner is
         # cleaned up; a cancellation is remembered and re-raised afterwards.
         try:
+            if retention_worker is not None:
+                try:
+                    await retention_worker.stop()
+                except asyncio.CancelledError as exc:
+                    cleanup_cancel = exc
+                except Exception:
+                    logger.exception("Error while stopping the retention worker.")
             if digest_worker is not None:
                 try:
                     await digest_worker.stop()
@@ -199,7 +221,11 @@ async def _start_ai_worker(
         try:
             alert_client = alert_client_from_config(config)
             if alert_client is not None:
-                notifier = AlertNotifier(store, alert_client)
+                notifier = AlertNotifier(
+                    store,
+                    alert_client,
+                    test_chats=SelfTestChats.parse(getattr(config, "test_chats", None)),
+                )
         except Exception as exc:  # noqa: BLE001 - alerts must not stop AI
             logger.warning(
                 "Alert notifier initialization failed (%s); continuing without alerts.",
@@ -215,6 +241,7 @@ async def _start_ai_worker(
         max_attempts=config.llm_max_attempts,
         catalog=catalog,
         bootstrap_enabled=getattr(config, "llm_bootstrap_enabled", True),
+        concurrency=getattr(config, "llm_concurrency", DEFAULT_LLM_CONCURRENCY),
     )
     if notifier is not None:
         worker_kwargs["notifier"] = notifier
@@ -225,4 +252,11 @@ async def _start_ai_worker(
         **worker_kwargs,
     )
     await worker.start()
+    # Wake the worker as soon as the writer stores new messages instead of
+    # waiting for the next poll (the poll stays as a fallback).
+    writer = getattr(runner, "writer", None)
+    add_listener = getattr(writer, "add_listener", None)
+    wake = getattr(worker, "wake", None)
+    if callable(add_listener) and callable(wake):
+        add_listener(wake)
     return worker
