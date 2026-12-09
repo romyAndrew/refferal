@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from .classifier import CATEGORIES, CLASSIFIER_VERSION, Classification, classify
-from .models import IncomingMessage
 from .storage import MessageStore
 
 logger = logging.getLogger(__name__)

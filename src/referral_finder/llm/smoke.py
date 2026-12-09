@@ -35,7 +35,6 @@ from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
 from ..config import (
-    DEFAULT_LLM_MAX_API_REQUESTS_PER_DAY,
     ConfigError,
     resolve_environment,
     resolve_llm_max_api_requests_per_day,

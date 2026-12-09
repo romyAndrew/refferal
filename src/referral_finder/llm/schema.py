@@ -43,9 +43,7 @@ from typing import Optional
 from ..classifier import (
     CATEGORIES,
     COMPANY_CONTACT_SEARCH,
-    IRRELEVANT,
     JOB_INTEREST,
-    PAYOUT_STATUS_INQUIRY,
     RECRUITMENT_OFFER,
     REFERRAL_INQUIRY,
     REFERRAL_OFFER,
