@@ -115,9 +115,13 @@ deploy/            systemd units (collector, backup, dashboard) and VPS guide
   up to `LLM_CONCURRENCY` requests run in parallel, a backlog is processed
   without pauses, and the DeepSeek connection is kept open between requests
   (the urllib transport is used when `HTTPS_PROXY` is set).
-- **Alerts.** One alert per author per 24 hours across chats (repeats are
-  stored as `suppressed`; test chats are exempt). The alert shows the author
-  and when the message was written, and marks messages older than an hour.
+- **Alerts.** Every referral request gets its own alert, also when the same
+  person writes again. The alert shows the author and when the message was
+  written, and marks messages older than an hour.
+- **Test chats.** The owner's test chats (`TEST_CHATS`) are alerted but left
+  out of the digest, the morning summary, the dashboard (including freshness
+  and API requests) and the annotation sample. To see which chats are
+  excluded: `python -m referral_finder.selftest_chats`.
 - **Prompt injection.** The message text is fenced as untrusted data in the
   prompt; instructions inside it are not followed.
 - **Retention.** After `RETENTION_DAYS` (50) a message loses its text, author
@@ -486,7 +490,7 @@ Variables:
 | `ALERTS_ENABLED` | no | enable Telegram Bot API urgent alerts and fixed digests (default `false`) |
 | `ALERT_BOT_TOKEN` | when alerts are enabled | bot token; required if `ALERTS_ENABLED=true` |
 | `ALERT_CHAT_ID` | when alerts are enabled | numeric destination chat id; required if `ALERTS_ENABLED=true` |
-| `TEST_CHATS` | no | the owner's test chats (titles or ids, `;`-separated); alerted, but excluded from the digest, summary, dashboard and author merging (default `referral test;referral test super group`) |
+| `TEST_CHATS` | no | the owner's test chats (titles or ids, `;`-separated); alerted, but excluded from the digest, summary, dashboard and annotation sample; titles ignore case, punctuation and emoji (default `referral test;referral test super group`); check with `python -m referral_finder.selftest_chats` |
 | `RETENTION_DAYS` | no | days to keep message text and author data; older rows keep only anonymous counters (default `50`, `0` = forever) |
 | `HEALTH_SILENCE_HOURS` / `HEALTH_AI_STALL_MINUTES` | no | thresholds of the health check (defaults `3` / `15`) |
 | `LLM_*` / `DEEPSEEK_API_KEY` | no | AI settings are listed in the AI classification section above |

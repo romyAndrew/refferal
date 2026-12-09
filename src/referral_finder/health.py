@@ -193,7 +193,6 @@ def build_summary(db_path: Path, env, now: int) -> str:
     lines.append(f"Сообщений: {int(d.get('messages') or 0)} · в ИИ: {int(d.get('sent_to_ai') or 0)}")
     lines.append(
         f"Лидов (просят ссылку): <b>{leads}</b> · алертов отправлено: {int(d.get('alerts_sent') or 0)}"
-        f" · повторов склеено: {int(d.get('alerts_suppressed') or 0)}"
         f" · не доставлено: {int(d.get('alerts_failed') or 0)}"
     )
     latencies = sorted(

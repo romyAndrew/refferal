@@ -31,6 +31,7 @@ MODULES = [
     "referral_finder.analytics",
     "referral_finder.retention",
     "referral_finder.health",
+    "referral_finder.selftest_chats",
 ]
 
 

@@ -392,3 +392,17 @@ def test_default_output_dir_uses_local_app_data(monkeypatch, tmp_path):
     assert export.default_output_dir() == (
         tmp_path / "referral_finder" / "evaluation"
     )
+
+
+def test_test_chat_messages_are_never_offered_for_labelling(tmp_path):
+    from referral_finder.selftest_chats import SelfTestChats
+
+    messages = [(1, 1, "real-1"), (1, 2, "real-2"), (2, 1, "owner-test")]
+    analyses = [_analysis(c, m, "referral_request", 1) for c, m, _ in messages]
+    db = _create_db(tmp_path / "messages.db", messages, analyses)
+    summary = export.export_sample(
+        db, tmp_path / "out", test_chats=SelfTestChats.parse("2")
+    )
+    assert summary.exported == 2
+    texts = [row["text_redacted"] for row in _read_csv(tmp_path / "out" / "annotation_batch.csv")]
+    assert sorted(texts) == ["real-1", "real-2"]

@@ -94,6 +94,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     days = len(data["daily"])
     print(f"dashboard written: {args.out} days={days} "
           f"messages={data['overview']['text_messages_total']} "
+          f"test_chats_excluded={data['overview']['excluded_test_chats']} "
           f"seconds={time.monotonic() - started:.1f}")
     return 0
 

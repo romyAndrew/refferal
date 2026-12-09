@@ -8,6 +8,12 @@
 -- Python fills it before this script runs; by hand it simply stays empty.
 CREATE TEMP TABLE IF NOT EXISTS excluded_chats (chat_id INTEGER PRIMARY KEY);
 
+-- Every stored message except the test chats: totals and freshness use this,
+-- so test messages cannot make collection look alive.
+CREATE TEMP VIEW real_messages AS
+SELECT * FROM messages
+WHERE chat_id NOT IN (SELECT chat_id FROM excluded_chats);
+
 -- One row per text message with its reporting day/hour and origin. Messages
 -- anonymised by the retention job (text_purged = 1) still count: only their
 -- text and author were removed.

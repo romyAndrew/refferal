@@ -1,4 +1,4 @@
-"""Alerts: retries survive outages, one alert per author, readable details,
+"""Alerts: retries survive outages, every request is alerted, readable details,
 and the owner's test chats are excluded from the digest."""
 
 from datetime import datetime
@@ -109,51 +109,19 @@ def test_bot_api_status_codes_are_classified():
             assert "123:abc" not in str(exc)
 
 
-# --- one alert per author ------------------------------------------------------
+# --- every request is alerted (no per-author limit) ---------------------------
 
-async def test_same_author_in_another_chat_is_suppressed_for_a_day(tmp_path):
-    with MessageStore(tmp_path / "db") as store:
-        seed(store, CHAT, 1)
-        seed(store, OTHER_CHAT, 1)
-        seed(store, OTHER_CHAT, 2)
-        clock = Clock(10_000)
-        client = Client()
-        notifier = AlertNotifier(store, client, clock=clock)
-        assert await notifier.notify(CHAT, 1, LEAD) is True
-        assert await notifier.notify(OTHER_CHAT, 1, LEAD) is False
-        assert store.get_notification(OTHER_CHAT, 1, REFERRAL_REQUEST)["status"] == "suppressed"
-        assert len(client.messages) == 1
-        clock.advance(24 * 3600 + 1)
-        assert await notifier.notify(OTHER_CHAT, 2, LEAD) is True
-
-
-async def test_different_authors_and_test_chats_are_never_suppressed(tmp_path):
+async def test_same_author_gets_an_alert_for_every_request(tmp_path):
     with MessageStore(tmp_path / "db") as store:
         seed(store, CHAT, 1, sender=1)
-        seed(store, CHAT, 2, sender=2)
+        seed(store, CHAT, 2, sender=1)
+        seed(store, OTHER_CHAT, 1, sender=1)
         seed(store, TEST_CHAT, 1, sender=1, title="Referral Test")
-        seed(store, TEST_CHAT, 2, sender=1, title="Referral Test")
-        client = Client()
-        notifier = AlertNotifier(store, client, clock=Clock(10_000),
-                                 test_chats=SelfTestChats.parse(None))
-        assert await notifier.notify(CHAT, 1, LEAD) is True
-        assert await notifier.notify(CHAT, 2, LEAD) is True
-        assert await notifier.notify(TEST_CHAT, 1, LEAD) is True
-        assert await notifier.notify(TEST_CHAT, 2, LEAD) is True
-        assert len(client.messages) == 4
-
-
-async def test_suppressed_pending_marker_is_not_resumed(tmp_path):
-    with MessageStore(tmp_path / "db") as store:
-        seed(store, CHAT, 1)
-        seed(store, OTHER_CHAT, 1)
-        store.mark_notification_pending(OTHER_CHAT, 1, REFERRAL_REQUEST, created_at_utc=1)
         client = Client()
         notifier = AlertNotifier(store, client, clock=Clock(10_000))
-        await notifier.notify(CHAT, 1, LEAD)
-        await notifier.notify(OTHER_CHAT, 1, LEAD)
-        assert await notifier.resume_pending() == 0
-        assert len(client.messages) == 1
+        for chat_id, message_id in ((CHAT, 1), (CHAT, 2), (OTHER_CHAT, 1), (TEST_CHAT, 1)):
+            assert await notifier.notify(chat_id, message_id, LEAD) is True
+        assert len(client.messages) == 4
 
 
 # --- alert text ------------------------------------------------------------------

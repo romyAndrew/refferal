@@ -334,51 +334,6 @@ class AlertsMixin:
         )
         self._conn.commit()
 
-    def mark_notification_suppressed(
-        self, chat_id, message_id, category, at_utc: Optional[int] = None
-    ) -> None:
-        """Record that an alert was deliberately not sent (duplicate author).
-
-        Creates the row, or turns a ``pending`` marker into ``suppressed``; a
-        ``sent`` or ``failed`` row is never changed.
-        """
-        now = int(time.time() if at_utc is None else at_utc)
-        self._conn.execute(
-            """
-            INSERT INTO message_notifications (
-                chat_id, message_id, category, status, attempts, error,
-                created_at_utc, updated_at_utc, sent_at_utc
-            )
-            VALUES (?, ?, ?, 'suppressed', 0, NULL, ?, ?, NULL)
-            ON CONFLICT(chat_id, message_id, category) DO UPDATE SET
-                status = 'suppressed',
-                updated_at_utc = excluded.updated_at_utc
-            WHERE message_notifications.status = 'pending'
-            """,
-            (int(chat_id), int(message_id), str(category), now, now),
-        )
-        self._conn.commit()
-
-    def sender_alerted_since(
-        self, sender_id: int, since_utc: int, category: str = "referral_request"
-    ) -> bool:
-        """True if an alert for this sender (any chat) was sent since ``since_utc``."""
-        row = self._conn.execute(
-            """
-            SELECT 1
-            FROM message_notifications AS n
-            JOIN messages AS m
-                ON m.chat_id = n.chat_id AND m.message_id = n.message_id
-            WHERE n.status = 'sent'
-              AND n.category = ?
-              AND n.sent_at_utc >= ?
-              AND m.sender_id = ?
-            LIMIT 1
-            """,
-            (str(category), int(since_utc), int(sender_id)),
-        ).fetchone()
-        return row is not None
-
     def mark_notification_failed(
         self,
         chat_id,

@@ -436,7 +436,6 @@ DEFAULT_ALERT_RETRY_INTERVAL_SECONDS = 60
 # multi-hour outage still delivers the alert once the connection is back.
 DEFAULT_ALERT_RETRY_WINDOW_SECONDS = 24 * 3600
 # One person asking in several chats within this window gets one alert.
-DEFAULT_ALERT_DEDUP_WINDOW_SECONDS = 24 * 3600
 
 
 class AlertNotifier:
@@ -457,8 +456,6 @@ class AlertNotifier:
         max_attempts: int = DEFAULT_ALERT_MAX_ATTEMPTS,
         retry_interval_seconds: int = DEFAULT_ALERT_RETRY_INTERVAL_SECONDS,
         retry_window_seconds: int = DEFAULT_ALERT_RETRY_WINDOW_SECONDS,
-        test_chats=None,
-        dedup_window_seconds: int = DEFAULT_ALERT_DEDUP_WINDOW_SECONDS,
     ):
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -470,8 +467,6 @@ class AlertNotifier:
         self._max_attempts = int(max_attempts)
         self._retry_interval_seconds = int(retry_interval_seconds)
         self._retry_window_seconds = int(retry_window_seconds)
-        self._test_chats = test_chats
-        self._dedup_window_seconds = int(dedup_window_seconds)
 
     def _error_detail(self, exc: BaseException) -> str:
         safe = getattr(self._client, "safe_error_detail", None)
@@ -544,36 +539,7 @@ class AlertNotifier:
             metadata = self._store.fetch_alert_message(chat_id, message_id) or {}
         except Exception:
             metadata = {}
-        if self._is_repeat_author(chat_id, metadata):
-            try:
-                self._store.mark_notification_suppressed(
-                    chat_id, message_id, REFERRAL_REQUEST, at_utc=self._clock()
-                )
-            except Exception:
-                logger.exception("Failed to store a suppressed alert")
-            logger.info("Alert suppressed: the same author was alerted recently.")
-            return False
         return await self._send_and_record(chat_id, message_id, metadata)
-
-    def _is_repeat_author(self, chat_id: int, metadata: Dict[str, Any]) -> bool:
-        """Same person already alerted within the dedup window (test chats exempt)."""
-        if self._dedup_window_seconds <= 0:
-            return False
-        sender_id = metadata.get("sender_id")
-        if sender_id is None or metadata.get("sender_kind") in ("anonymous", "channel", "chat"):
-            return False
-        if self._test_chats is not None and self._test_chats.matches(
-            chat_id, metadata.get("chat_title")
-        ):
-            return False  # the owner tests alerts there and must get every one
-        finder = getattr(self._store, "sender_alerted_since", None)
-        if not callable(finder):
-            return False
-        try:
-            return finder(sender_id, int(self._clock()) - self._dedup_window_seconds)
-        except Exception:
-            logger.exception("Failed to check recent alerts for the author")
-            return False
 
     async def retry_failed(self, *, limit: int = 25) -> int:
         """Retry durable failed alerts that are due and below the attempt cap.
