@@ -1,15 +1,33 @@
 # Telegram Referral Lead Finder
 
-A local tool that monitors selected Telegram chats via the official MTProto API
-(Telethon), stores new messages locally, and can optionally analyse them for
-courier-job/referral interest with an opt-in LLM worker.
+A tool that monitors selected Telegram chats via the official MTProto API
+(Telethon), finds people asking for a courier-service referral link, sends an
+instant Telegram alert, and reports the results on an analytics dashboard.
 
-**Current status: stages 3–8, the AI extension A/B1–B4, and privacy/robustness
-fixes D1–D12 are implemented.** SQLite storage, deduplication, bounded startup
-history reconciliation, forum-topic support, the rule-based classifier, the
-optional DeepSeek worker, bootstrap/steady analysis, the shared daily request
-budget, the read-only report, live-backfill and the live smoke command are all
-present.
+```
+Telegram chats ─▶ collector ─▶ SQLite ─▶ keyword prefilter ─▶ LLM (DeepSeek) ─▶ alert / digest bot
+                                   │
+                                   └──▶ python -m referral_finder.analytics ─▶ dashboard.html (hourly)
+```
+
+**Analytics.** Business questions, metric definitions, the decision rules and the
+current (preliminary) conclusions are in **[ANALYSIS.md](ANALYSIS.md)** (Russian).
+Try the dashboard without Telegram on synthetic data:
+
+```
+python scripts/make_demo_db.py --out demo.db
+python -m referral_finder.analytics --db demo.db --out demo-dashboard.html
+```
+
+The rest of this file documents the collector, the AI pipeline and their
+guarantees in detail.
+
+**Current status: stages 3–8, the AI extension A/B1–B4, privacy/robustness
+fixes D1–D12, alerts/digests and the analytics dashboard are implemented.**
+SQLite storage, deduplication, bounded startup history reconciliation,
+forum-topic support, the rule-based classifier, the optional DeepSeek worker,
+bootstrap/steady analysis, the shared daily request budget, the read-only report,
+live-backfill, the live smoke command and the dashboard are all present.
 
 New incoming text messages are persisted through a bounded queue with a single
 writer; repeated delivery of the same `(chat_id, message_id)` is ignored.
@@ -32,7 +50,8 @@ Telegram chat/message IDs.
 ## Requirements
 
 - Python 3.11+ (developed on 3.12)
-- Windows + VS Code (local development)
+- Windows (local development, PowerShell commands below) or Linux/VPS
+  (systemd, see [deploy/README.md](deploy/README.md))
 - Telethon `1.45.x` (installed automatically as a project dependency; the
   range is patch-only to keep behavior stable)
 
@@ -56,6 +75,9 @@ src/referral_finder/
   classify.py          post-persist service + offline backfill CLI
   companies.py         company catalog loading and person-search matching
   telegram_client.py   Telethon client, incoming handler, lifecycle
+  analytics/           SQL metrics + self-contained HTML dashboard (see ANALYSIS.md)
+    sql/               one documented query per dashboard block
+    assets/            dashboard CSS/JS (no external libraries)
   llm/
     base.py            provider interface and errors
     budget.py          persistent UTC daily HTTP-request budget
@@ -72,7 +94,26 @@ src/referral_finder/
     versioning.py      effective analysis version
 tests/unit/        unit + integration tests (no Telegram, no network)
 tests/data/        synthetic classifier examples (no real messages)
+evaluation/        offline quality evaluation (manual labels, scoring)
+scripts/           backup/restore, demo database, dashboard launchers
+deploy/            systemd units (collector, backup, dashboard) and VPS guide
 ```
+
+### Analytics dashboard
+
+```
+.\.venv\Scripts\python -m referral_finder.analytics --out reports\dashboard.html [--db PATH] [--labels labels.csv]
+.\scripts\dashboard.ps1                      # same, with defaults
+.\scripts\register_dashboard_task.ps1        # rebuild every hour (Task Scheduler)
+```
+
+The database path defaults to `DB_PATH` from `.env`. The live database is only
+read, through a temporary snapshot, so the command can run while the collector is
+writing. The HTML has no external dependencies, contains aggregates only (no
+texts, names, usernames or Telegram ids; chats are shown as "Чат 1..N"), and
+offers 7/30/90-day/all-time views, tooltips, table views and a dark theme. On a
+VPS the systemd timer in `deploy/` rebuilds it hourly. Metric definitions are in
+[ANALYSIS.md](ANALYSIS.md).
 
 ### Message storage
 

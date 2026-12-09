@@ -1,0 +1,27 @@
+# Builds the analytics dashboard from a read-only snapshot of the live database.
+# Started by referral-finder-dashboard.timer; safe to run while the collector runs.
+[Unit]
+Description=Telegram Referral Finder analytics dashboard
+Documentation=file:/opt/referral-finder/ANALYSIS.md
+
+[Service]
+Type=oneshot
+User=referral
+Group=referral
+WorkingDirectory=/opt/referral-finder
+Environment=REFERRAL_FINDER_ENV_FILE=/etc/referral-finder/referral.env
+Environment=PYTHONUTF8=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/referral-finder/.venv/bin/python -m referral_finder.analytics --db /var/lib/referral-finder/messages.db --out /var/lib/referral-finder/reports/dashboard.html
+# Low priority: never compete with the collector.
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/referral-finder
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=referral-finder-dashboard

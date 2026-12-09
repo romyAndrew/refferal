@@ -19,7 +19,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -258,7 +258,7 @@ def build_parser(default_input: Path) -> argparse.ArgumentParser:
         default=default_input,
         help=(
             "predictions CSV to read (default: "
-            "%LOCALAPPDATA%\\referral_finder\\evaluation\\recent_predictions.csv)"
+            "%%LOCALAPPDATA%%\\referral_finder\\evaluation\\recent_predictions.csv)"
         ),
     )
     return parser

@@ -61,7 +61,9 @@ _REFERRAL = (
 )
 _COURIER = r"(?:курьер\w*|курер\w*|courier\w*|kuryer\w*|kurier\w*)"
 _DELIVERY = r"(?:доставк\w*|развоз\w*|deliver\w*|dostavk\w*)"
-_JOB_KIND = r"(?:пеш(?:ий|ем|ком|еход\w*)|вело\w*|самокат\w*|водител\w*)"
+# ``вело`` must start a longer word (велокурьер, велосипед, велодоставка), so
+# verbs such as "привело", "вело", "велось", "развело" do not open the gate.
+_JOB_KIND = r"(?:пеш(?:ий|ем|ком|еход\w*)|(?<!\w)вело(?!сь(?!\w))\w+|самокат\w*|водител\w*)"
 
 # A code/link request can be phrased without any explicit referral word, for
 # example "Есть код для подключения?" or "Нужна ссылка для регистрации". Such

@@ -1,9 +1,14 @@
-"""Offline tests for referral-request alert integration with the AI worker."""
+"""Offline tests for referral-request alert integration with the AI worker.
+
+The worker is the production :class:`BootstrapSteadyWorker`; the seeded
+messages form its bootstrap snapshot, so they are analysed and routed through
+the same notifier as live messages.
+"""
 
 import asyncio
 
 from referral_finder.classifier import JOB_INTEREST, REFERRAL_REQUEST
-from referral_finder.llm import AiWorker, AnalysisResult, FakeProvider
+from referral_finder.llm import AnalysisResult, BootstrapSteadyWorker, FakeProvider
 from referral_finder.llm.notifications import (
     AlertNotifier,
     NotificationError,
@@ -50,6 +55,17 @@ class FakeAlertClient:
         if self.error is not None:
             raise self.error
         self.messages.append(text)
+
+
+def make_worker(store, provider, notifier):
+    return BootstrapSteadyWorker(
+        store,
+        provider,
+        [CHAT],
+        enabled=True,
+        wait=CycleWait(),
+        notifier=notifier,
+    )
 
 
 class Clock:
@@ -100,17 +116,11 @@ async def test_referral_request_sends_exactly_one_alert(tmp_path):
     try:
         seed(store, 1)
         client = FakeAlertClient()
-        worker = AiWorker(
-            store,
-            referral_provider(),
-            enabled=True,
-            wait=CycleWait(),
-            notifier=AlertNotifier(store, client),
-        )
+        worker = make_worker(store, referral_provider(), AlertNotifier(store, client))
 
         await worker.start()
         try:
-            await wait_until(lambda: worker.processed >= 1)
+            await wait_until(lambda: worker.bootstrap_processed >= 1)
         finally:
             await worker.stop()
 
@@ -136,17 +146,11 @@ async def test_non_referral_category_does_not_send_alert(tmp_path):
                 JOB_INTEREST, True, 0.9, "ok"
             )
         )
-        worker = AiWorker(
-            store,
-            provider,
-            enabled=True,
-            wait=CycleWait(),
-            notifier=AlertNotifier(store, client),
-        )
+        worker = make_worker(store, provider, AlertNotifier(store, client))
 
         await worker.start()
         try:
-            await wait_until(lambda: worker.processed >= 1)
+            await wait_until(lambda: worker.bootstrap_processed >= 1)
         finally:
             await worker.stop()
 
@@ -182,17 +186,11 @@ async def test_bot_api_error_does_not_break_classification_or_worker(tmp_path):
         seed(store, 1)
         seed(store, 2)
         client = FakeAlertClient(error=NotificationError("bot down"))
-        worker = AiWorker(
-            store,
-            referral_provider(),
-            enabled=True,
-            wait=CycleWait(),
-            notifier=AlertNotifier(store, client),
-        )
+        worker = make_worker(store, referral_provider(), AlertNotifier(store, client))
 
         await worker.start()
         try:
-            await wait_until(lambda: worker.processed >= 2)
+            await wait_until(lambda: worker.bootstrap_processed >= 2)
         finally:
             await worker.stop()
 
@@ -204,7 +202,7 @@ async def test_bot_api_error_does_not_break_classification_or_worker(tmp_path):
             )["status"] == "failed"
         # Both messages were still classified successfully.
         assert worker.last_error is None
-        assert worker.processed == 2
+        assert worker.bootstrap_processed == 2
     finally:
         store.close()
 

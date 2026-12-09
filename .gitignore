@@ -41,3 +41,7 @@ coverage.xml
 htmlcov/
 __pycache__/
 *.py[cod]
+
+# --- Generated reports (contain business data) ---------------------------
+/reports/
+*.dashboard.html

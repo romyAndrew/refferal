@@ -21,6 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
+_EVAL_DIR = Path(__file__).resolve().parent
+if str(_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVAL_DIR))
+
+from eval_common import positive_int as _positive_int  # noqa: E402
+
 DEFAULT_SIZE = 150
 DEFAULT_SEED = 20261019
 INPUT_FILENAME = "recent_messages.csv"
@@ -64,16 +70,6 @@ def default_input_path() -> Path:
 
 def default_output_path() -> Path:
     return default_evaluation_dir() / OUTPUT_FILENAME
-
-
-def _positive_int(value: str) -> int:
-    try:
-        result = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a positive integer") from exc
-    if result <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return result
 
 
 def _read_input_rows(path: Path):
@@ -182,7 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "input CSV (default: "
-            "%LOCALAPPDATA%\\referral_finder\\evaluation\\recent_messages.csv)"
+            "%%LOCALAPPDATA%%\\referral_finder\\evaluation\\recent_messages.csv)"
         ),
     )
     parser.add_argument(
@@ -191,7 +187,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "output CSV (default: "
-            "%LOCALAPPDATA%\\referral_finder\\evaluation"
+            "%%LOCALAPPDATA%%\\referral_finder\\evaluation"
             "\\real_annotation_sample.csv)"
         ),
     )

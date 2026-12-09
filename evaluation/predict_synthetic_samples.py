@@ -31,17 +31,19 @@ import os
 import random
 import sys
 import tempfile
-import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from referral_finder.classifier import CATEGORIES
+_EVAL_DIR = Path(__file__).resolve().parent
+if str(_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVAL_DIR))
+
 from referral_finder.config import ConfigError, load_config
 from referral_finder.llm.base import (
     LLMBudgetExceededError,
@@ -53,10 +55,20 @@ from referral_finder.llm.budget import ApiRequestBudget
 from referral_finder.llm.factory import DEEPSEEK_API_KEY_ENV, provider_from_config
 from referral_finder.llm.schema import (
     ValidationError,
-    expected_relevant,
     validate_analysis,
 )
 from referral_finder.storage import MessageStore
+
+import eval_common
+from eval_common import (  # noqa: F401 - re-exported for the other scripts
+    EvaluationError,
+    Prediction,
+    default_output_dir,
+    format_relevant as _format_relevant,
+    parse_relevant as _parse_relevant,
+    positive_int as _positive_int,
+    write_csv_atomic as _write_csv_atomic,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +109,6 @@ _NO_CHATS_PATH = (
 )
 
 
-class EvaluationError(ValueError):
-    """A safe, user-facing evaluation error (never contains message text)."""
-
-
 @dataclass(frozen=True)
 class Sample:
     sample_id: str
@@ -108,12 +116,6 @@ class Sample:
     gold_category: str
     gold_relevant: str
     notes: str
-
-
-@dataclass(frozen=True)
-class Prediction:
-    category: str
-    relevant: Optional[bool]
 
 
 @dataclass(frozen=True)
@@ -130,11 +132,9 @@ class RunResult:
         return self.successful == self.total
 
 
-def default_output_dir(environ: Optional[Mapping[str, str]] = None) -> Path:
-    env = os.environ if environ is None else environ
-    local_app_data = env.get("LOCALAPPDATA")
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "referral_finder" / "evaluation"
+def load_existing_predictions(path: Path) -> Dict[str, Prediction]:
+    """Read already-paid predictions so a rerun can skip them."""
+    return eval_common.load_existing_predictions(path, KEY_FIELDS)
 
 
 def _detect_delimiter(first_line: str) -> str:
@@ -225,106 +225,6 @@ def load_samples(path: Path) -> Tuple[Sample, ...]:
             )
         )
     return tuple(samples)
-
-
-def _parse_relevant(value: str, line_number: int) -> Optional[bool]:
-    normalized = value.strip().lower()
-    if not normalized:
-        return None
-    if normalized == "true":
-        return True
-    if normalized == "false":
-        return False
-    raise EvaluationError(
-        f"predictions file line {line_number}: predicted_relevant must be "
-        "true, false, or empty"
-    )
-
-
-def load_existing_predictions(path: Path) -> Dict[str, Prediction]:
-    """Read already-paid predictions so a rerun can skip them."""
-    if not path.is_file():
-        return {}
-
-    predictions: Dict[str, Prediction] = {}
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise EvaluationError("predictions file header is missing")
-            fields = tuple(field.strip() for field in reader.fieldnames)
-            if fields != KEY_FIELDS:
-                raise EvaluationError(
-                    "predictions file header must be: " + ",".join(KEY_FIELDS)
-                )
-            for record in reader:
-                if None in record:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num} has extra fields"
-                    )
-                sample_id = (record.get("sample_id") or "").strip()
-                category = (record.get("predicted_category") or "").strip()
-                if not sample_id or not category:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num} is incomplete"
-                    )
-                if sample_id in predictions:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "duplicate sample_id"
-                    )
-                if category not in CATEGORIES:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "unknown predicted_category"
-                    )
-                relevant = _parse_relevant(
-                    record.get("predicted_relevant") or "", reader.line_num
-                )
-                if relevant != expected_relevant(category):
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "predicted_relevant is inconsistent with category"
-                    )
-                predictions[sample_id] = Prediction(category, relevant)
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise EvaluationError(f"cannot read predictions file: {exc}") from exc
-
-    return predictions
-
-
-def _format_relevant(value: Optional[bool]) -> str:
-    if value is None:
-        return ""
-    return "true" if value else "false"
-
-
-def _write_csv_atomic(
-    path: Path, fieldnames: Sequence[str], rows: Iterable[Dict[str, str]]
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    os.close(descriptor)
-    temp_path = Path(temp_name)
-    try:
-        with temp_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=list(fieldnames),
-                extrasaction="ignore",
-                lineterminator="\n",
-            )
-            writer.writeheader()
-            writer.writerows(rows)
-        os.replace(str(temp_path), str(path))
-    except BaseException:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
-        raise
 
 
 def _write_outputs(
@@ -543,16 +443,6 @@ def run_file(
             store.close()
 
 
-def _positive_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return parsed
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -578,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "directory for result files and the isolated evaluation budget "
-            "database (default: %LOCALAPPDATA%\\referral_finder\\evaluation)"
+            "database (default: %%LOCALAPPDATA%%\\referral_finder\\evaluation)"
         ),
     )
     parser.add_argument(

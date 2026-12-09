@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "referral-finder"
 version = "0.1.0"
-description = "Telegram referral lead finder. Stage 1: project skeleton only (no Telegram connection yet)."
+description = "Telegram referral lead finder: collects messages, finds referral-link requests with rules + LLM, alerts, and an analytics dashboard."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -26,6 +26,9 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"referral_finder.analytics" = ["sql/*.sql", "assets/*.css", "assets/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

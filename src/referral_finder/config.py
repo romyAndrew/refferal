@@ -37,7 +37,7 @@ DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_LLM_MAX_INPUT_CHARS = 4000
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 400
 
-# Background AI worker settings (see llm/worker.py). Conservative defaults:
+# Background AI worker settings (see llm/bootstrap.py). Conservative defaults:
 # poll every 5s, analyse at most 25 messages per cycle, retry a failure up to 3
 # times. Criteria default to empty (the user must opt in explicitly).
 DEFAULT_LLM_CRITERIA = ""

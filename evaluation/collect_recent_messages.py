@@ -36,6 +36,12 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+_EVAL_DIR = Path(__file__).resolve().parent
+if str(_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_EVAL_DIR))
+
+from eval_common import positive_int as _positive_int  # noqa: E402
+
 from referral_finder.config import Config, load_config
 from referral_finder.telegram_client import create_client
 
@@ -98,16 +104,6 @@ def default_output_dir() -> Path:
     if local_app_data:
         return Path(local_app_data) / "referral_finder" / "evaluation"
     return Path.home() / ".local" / "share" / "referral_finder" / "evaluation"
-
-
-def _positive_int(value: str) -> int:
-    try:
-        result = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a positive integer") from exc
-    if result <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return result
 
 
 def _redact_phone(match: "re.Match[str]") -> str:
@@ -268,7 +264,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "CSV file path (or existing directory); default: "
-            "%LOCALAPPDATA%\\referral_finder\\evaluation\\recent_messages.csv"
+            "%%LOCALAPPDATA%%\\referral_finder\\evaluation\\recent_messages.csv"
         ),
     )
     return parser

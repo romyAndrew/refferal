@@ -48,18 +48,18 @@ from referral_finder.llm.budget import ApiRequestBudget
 from referral_finder.llm.factory import provider_from_config
 from referral_finder.llm.schema import (
     ValidationError,
-    expected_relevant,
     validate_analysis,
 )
 from referral_finder.scrubbing import scrub
 from referral_finder.storage import MessageStore
 
+import eval_common
+from eval_common import positive_int as _positive_int
 from predict_synthetic_samples import (
     EvaluationError,
     Prediction,
     _evaluation_config,
     _format_relevant,
-    _parse_relevant,
     _write_csv_atomic,
     default_output_dir,
 )
@@ -143,57 +143,7 @@ def output_paths(output_dir: Path) -> OutputPaths:
 
 
 def _read_input_rows(path: Path) -> List[Dict[str, str]]:
-    if not path.is_file():
-        raise EvaluationError("input CSV does not exist")
-
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise EvaluationError("input CSV header is missing")
-
-            raw_fields = tuple(reader.fieldnames)
-            fields = tuple(field.strip() for field in raw_fields)
-            if len(set(fields)) != len(fields):
-                raise EvaluationError("input CSV has duplicate column names")
-
-            missing = [
-                field
-                for field in INPUT_REQUIRED_FIELDS
-                if field not in fields
-            ]
-            if missing:
-                raise EvaluationError(
-                    "input CSV must contain columns: "
-                    + ", ".join(INPUT_REQUIRED_FIELDS)
-                )
-
-            rows: List[Dict[str, str]] = []
-            for record in reader:
-                if None in record:
-                    raise EvaluationError(
-                        f"input CSV line {reader.line_num} has extra fields"
-                    )
-                values = {
-                    field: (record.get(raw_field) or "")
-                    for field, raw_field in zip(fields, raw_fields)
-                }
-                if not any(value.strip() for value in values.values()):
-                    continue
-                if not values["sample_id"].strip():
-                    raise EvaluationError(
-                        f"input CSV line {reader.line_num}: sample_id is empty"
-                    )
-                if not values["text_redacted"].strip():
-                    raise EvaluationError(
-                        f"input CSV line {reader.line_num}: "
-                        "text_redacted is empty"
-                    )
-                rows.append(values)
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise EvaluationError(f"cannot read input CSV: {exc}") from exc
-
-    return rows
+    return eval_common.read_input_rows(path, INPUT_REQUIRED_FIELDS)
 
 
 def load_samples(path: Path) -> Tuple[RecentSample, ...]:
@@ -224,59 +174,6 @@ def load_samples(path: Path) -> Tuple[RecentSample, ...]:
     return tuple(samples)
 
 
-def load_existing_predictions(path: Path) -> Dict[str, Prediction]:
-    """Read successful predictions persisted by an earlier run."""
-    if not path.is_file():
-        return {}
-
-    predictions: Dict[str, Prediction] = {}
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise EvaluationError("predictions file header is missing")
-            fields = tuple(field.strip() for field in reader.fieldnames)
-            if fields != PREDICTION_FIELDS:
-                raise EvaluationError(
-                    "predictions file header must be: "
-                    + ",".join(PREDICTION_FIELDS)
-                )
-            for record in reader:
-                if None in record:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num} has extra fields"
-                    )
-                sample_id = (record.get("sample_id") or "").strip()
-                category = (record.get("predicted_category") or "").strip()
-                if not sample_id or not category:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num} is incomplete"
-                    )
-                if sample_id in predictions:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "duplicate sample_id"
-                    )
-                if category not in CATEGORIES:
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "unknown predicted_category"
-                    )
-                relevant = _parse_relevant(
-                    record.get("predicted_relevant") or "", reader.line_num
-                )
-                if relevant != expected_relevant(category):
-                    raise EvaluationError(
-                        f"predictions file line {reader.line_num}: "
-                        "predicted_relevant is inconsistent with category"
-                    )
-                predictions[sample_id] = Prediction(category, relevant)
-    except (OSError, UnicodeError, csv.Error) as exc:
-        raise EvaluationError(f"cannot read predictions file: {exc}") from exc
-
-    return predictions
-
-
 def is_lead_candidate(category: str, relevant: Optional[bool]) -> bool:
     """Lead categories always qualify; any relevant category qualifies too."""
     return category in LEAD_CATEGORIES or relevant is True
@@ -292,6 +189,11 @@ def _prediction_row(
         "predicted_relevant": _format_relevant(prediction.relevant),
         "notes": "",
     }
+
+
+def load_existing_predictions(path: Path) -> Dict[str, Prediction]:
+    """Read successful predictions persisted by an earlier run."""
+    return eval_common.load_existing_predictions(path, PREDICTION_FIELDS)
 
 
 def _write_outputs(
@@ -514,16 +416,6 @@ def run_file(
             store.close()
 
 
-def _positive_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return parsed
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -544,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "input CSV with sample_id and text_redacted (default: "
-            "%LOCALAPPDATA%\\referral_finder\\evaluation\\recent_messages.csv)"
+            "%%LOCALAPPDATA%%\\referral_finder\\evaluation\\recent_messages.csv)"
         ),
     )
     parser.add_argument(
@@ -553,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "output directory for the four result CSVs and the evaluation "
-            "budget (default: %LOCALAPPDATA%\\referral_finder\\evaluation)"
+            "budget (default: %%LOCALAPPDATA%%\\referral_finder\\evaluation)"
         ),
     )
     parser.add_argument(
