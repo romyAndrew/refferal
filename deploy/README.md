@@ -304,6 +304,36 @@ Preserve the damaged database under a different name for investigation.
 
 Run a restore drill periodically, not only after an incident.
 
+## Analytics dashboard
+
+`python -m referral_finder.analytics` builds one self-contained HTML page from a
+read-only snapshot of the live database (SQLite backup API into a temporary file,
+the same mechanism as the backup script), so it can run while the collector is
+writing. The page contains aggregates only: no message text, names, usernames,
+links or Telegram ids. Metric definitions and conclusions are in
+[`ANALYSIS.md`](../ANALYSIS.md).
+
+Install the unit and timer (hourly rebuild; edit `OnCalendar` for a daily report):
+
+```bash
+sudo install -m 0644 /opt/referral-finder/deploy/referral-finder-dashboard.service /etc/systemd/system/
+sudo install -m 0644 /opt/referral-finder/deploy/referral-finder-dashboard.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now referral-finder-dashboard.timer
+sudo systemctl start referral-finder-dashboard.service     # build once now
+sudo journalctl -u referral-finder-dashboard -n 20 --no-pager
+```
+
+The page is written atomically to `/var/lib/referral-finder/reports/dashboard.html`.
+To look at it, copy it to your computer (`scp vps:/var/lib/referral-finder/reports/dashboard.html .`)
+or serve that single file behind HTTP basic auth; do not expose the directory.
+Add `--labels /path/labels.csv` to `ExecStart` to show quality on a hand-labelled
+sample, and `--show-chat-titles` only if the file never leaves the team.
+
+On Windows the same report is built by `scripts\dashboard.ps1`; schedule it with
+`scripts\register_dashboard_task.ps1` (hourly) or
+`scripts\register_dashboard_task.ps1 -DailyAt 07:10`.
+
 ## Timezone, digest, and scheduling
 
 - Digest slots are fixed at 15:00 and 23:00 `Europe/Moscow` by
