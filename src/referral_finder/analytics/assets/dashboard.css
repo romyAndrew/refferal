@@ -107,6 +107,7 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 2px; }
 table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.data th { text-align: left; font-weight: 600; color: var(--text-secondary); border-bottom: 1px solid var(--grid); padding: 6px 8px; white-space: nowrap; }
 table.data td { border-bottom: 1px solid var(--grid); padding: 6px 8px; font-variant-numeric: tabular-nums; }
+table.data td:first-child { white-space: nowrap; }
 table.data td.num, table.data th.num { text-align: right; }
 .table-wrap { max-height: 360px; overflow: auto; margin-top: 8px; }
 .meter { position: relative; height: 8px; border-radius: 4px; background: var(--seq-0); min-width: 80px; }

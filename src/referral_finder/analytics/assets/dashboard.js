@@ -257,8 +257,9 @@
     var bw = W - labelW - valueW - 8;
     rows.forEach(function (r, i) {
       var y0 = i * rowH + 4, bh = 18, len = Math.max(r.value > 0 ? 2 : 0, (r.value / maxV) * bw);
-      var label = r.label.length > 34 ? r.label.slice(0, 33) + "…" : r.label;
-      svgEl("text", { x: 0, y: y0 + 13, "class": "row-label" }, svg, label).style.fill = cssVar("--text-primary");
+      var labelNode = svgEl("text", { x: 0, y: y0 + 13, "class": "row-label" }, svg, r.label);
+      labelNode.style.fill = cssVar("--text-primary");
+      fitText(labelNode, r.label, labelW - 10);
       var color = cssVar(r.color || opts.color || "--series-1");
       if (len > 0) {
         var x0 = labelW, x1 = labelW + len, rr = Math.min(4, len);
@@ -285,6 +286,17 @@
     });
     var L = 0.2126 * lum[0] + 0.7152 * lum[1] + 0.0722 * lum[2];
     return (1.05 / (L + 0.05)) >= ((L + 0.05) / 0.05) ? "#ffffff" : "#0b0b0b";
+  }
+
+  // Shorten an SVG label with "…" until it fits; the full text stays in the
+  // tooltip, the aria-label and the table view.
+  function fitText(node, full, maxWidth) {
+    if (!node.getComputedTextLength || node.getComputedTextLength() <= maxWidth) return;
+    var text = full;
+    while (text.length > 3 && node.getComputedTextLength() > maxWidth) {
+      text = text.slice(0, -1);
+      node.textContent = text.replace(/[\s,.]+$/, "") + "…";
+    }
   }
 
   function seqColor(t) {
@@ -552,7 +564,8 @@
     var color = cssVar("--series-2");
     leads.forEach(function (v, i) {
       var cx = m.l + band * (i + 0.5);
-      if (i % 3 === 0) svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle" }, svg, i + ":00");
+      var every = band * 3 >= 44 ? 3 : 6;
+      if (i % every === 0) svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle" }, svg, i + ":00");
       if (v > 0) {
         var top = m.t + ih - (v / maxV) * ih, x0 = cx - bw / 2, x1 = cx + bw / 2, yb = m.t + ih, rr = Math.min(4, bw / 2, yb - top);
         svgEl("path", { d: "M" + x0 + "," + yb + "V" + (top + rr) + "Q" + x0 + "," + top + " " + (x0 + rr) + "," + top +
