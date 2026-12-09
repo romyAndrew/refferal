@@ -161,7 +161,7 @@ async def test_input_is_bounded():
     await provider(transport, max_input_chars=10).analyze(LLMRequest(text="a" * 500))
     payload = json.loads(transport.requests[0].body)
     content = payload["messages"][1]["content"]
-    assert content.split("Message:\n", 1)[1] == "a" * 10
+    assert content.split("<message>\n", 1)[1] == "a" * 10 + "\n</message>"
 
 
 async def test_server_error_retries_then_raises():
