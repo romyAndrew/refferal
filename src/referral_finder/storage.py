@@ -119,12 +119,6 @@ FROM messages
 WHERE chat_id = ? AND message_id = ?
 """
 
-_SELECT_ALL = """
-SELECT chat_id, message_id, date_utc, received_at_utc, text, sender_id
-FROM messages
-ORDER BY chat_id, message_id
-"""
-
 _METADATA_COLUMNS = (
     "topic_id",
     "topic_title",
@@ -410,20 +404,6 @@ UPDATE alert_digest_state
 SET next_due_at_utc = ?, last_slot_id = ?, last_slot_end_utc = ?,
     last_sent_at_utc = COALESCE(?, last_sent_at_utc),
     last_error = NULL, updated_at_utc = ?
-WHERE id = 1
-"""
-
-# Compatibility helpers retained for older callers from the interval scheduler.
-_UPDATE_ALERT_DIGEST_DUE = """
-UPDATE alert_digest_state
-SET next_due_at_utc = ?, last_error = NULL, updated_at_utc = ?
-WHERE id = 1
-"""
-
-_UPDATE_ALERT_DIGEST_SENT = """
-UPDATE alert_digest_state
-SET next_due_at_utc = ?, last_sent_at_utc = ?, last_error = NULL,
-    updated_at_utc = ?
 WHERE id = 1
 """
 
@@ -808,9 +788,20 @@ WHERE m.text IS NOT NULL
 
 # Steady selection: only messages strictly newer than the per-chat high-water
 # mark. Old history (including beyond the bootstrap window) is never selected.
-_SELECT_AI_UNPROCESSED_STEADY = """
-SELECT m.chat_id, m.message_id, m.text
-FROM messages m
+#
+# Performance: the steady worker polls every few seconds, and the pending set is
+# an anti-join over every steady message. To keep a poll cheap on a large
+# database the scan is driven by the table's rowid (``NOT INDEXED`` + ``rowid >
+# ?``) starting at an in-memory *floor*: every row at or below the floor is
+# known to be terminal (analysed, rejected by the prefilter, exhausted, without
+# text or outside the steady window). SQLite assigns increasing rowids on
+# insert, so a message stored later — even one with a lower Telegram message id
+# from history reconciliation — always lands above the floor. The floor is kept
+# per process and per selection identity and is reset to a full scan
+# periodically (see ``_STEADY_FULL_RESCAN_SECONDS``), so the selected set is
+# identical to a full scan; only the work per poll shrinks.
+_STEADY_PENDING_FROM = """
+FROM messages AS m NOT INDEXED
 JOIN ai_bootstrap_state s
     ON s.chat_id = m.chat_id
 LEFT JOIN message_ai_analysis a
@@ -823,37 +814,31 @@ LEFT JOIN message_prefilter p
     ON p.chat_id = m.chat_id
    AND p.message_id = m.message_id
    AND p.prefilter_version = ?
-WHERE m.text IS NOT NULL
+WHERE m.rowid > ?
+  AND m.text IS NOT NULL
   AND m.message_id > s.steady_after_message_id
   AND (a.chat_id IS NULL OR (a.status != 'ok' AND a.attempts < ?))
   AND (p.chat_id IS NULL OR p.matched = 1)
 {chat_filter}
-  AND (m.chat_id, m.message_id) > (?, ?)
+"""
+
+_SELECT_AI_UNPROCESSED_STEADY = (
+    "SELECT m.chat_id, m.message_id, m.text"
+    + _STEADY_PENDING_FROM
+    + """  AND (m.chat_id, m.message_id) > (?, ?)
 ORDER BY m.chat_id, m.message_id
 LIMIT ?
 """
+)
 
-_COUNT_AI_UNPROCESSED_STEADY = """
-SELECT COUNT(*)
-FROM messages m
-JOIN ai_bootstrap_state s
-    ON s.chat_id = m.chat_id
-LEFT JOIN message_ai_analysis a
-    ON a.chat_id = m.chat_id
-   AND a.message_id = m.message_id
-   AND a.provider = ?
-   AND a.model = ?
-   AND a.prompt_version = ?
-LEFT JOIN message_prefilter p
-    ON p.chat_id = m.chat_id
-   AND p.message_id = m.message_id
-   AND p.prefilter_version = ?
-WHERE m.text IS NOT NULL
-  AND m.message_id > s.steady_after_message_id
-  AND (a.chat_id IS NULL OR (a.status != 'ok' AND a.attempts < ?))
-  AND (p.chat_id IS NULL OR p.matched = 1)
-{chat_filter}
-"""
+_COUNT_AI_UNPROCESSED_STEADY = "SELECT COUNT(*)" + _STEADY_PENDING_FROM
+
+_MIN_PENDING_STEADY_ROWID = "SELECT MIN(m.rowid)" + _STEADY_PENDING_FROM
+
+# A full rescan from rowid 0 at least this often (seconds). It bounds the impact
+# of anything that could invalidate the floor (for example an external VACUUM,
+# which may renumber rowids) to one rescan interval.
+_STEADY_FULL_RESCAN_SECONDS = 3600.0
 
 # Read-only projection used by the report: one row per fixed bootstrap item with
 # the current analysis-version status/category/attempts (NULL when not analysed).
@@ -915,6 +900,7 @@ class MessageStore:
         if parent and not parent.exists():
             parent.mkdir(parents=True, exist_ok=True)
         self._closed = False
+        self._steady_floors: dict = {}
         self._conn = sqlite3.connect(str(self._db_path))
         try:
             self._init_schema()
@@ -1066,10 +1052,6 @@ class MessageStore:
     def fetch(self, chat_id: int, message_id: int) -> Optional[Row]:
         """Return a single stored row or ``None``."""
         return self._conn.execute(_SELECT_ONE, (chat_id, message_id)).fetchone()
-
-    def fetch_all(self) -> list:
-        """Return all stored rows ordered by ``(chat_id, message_id)``."""
-        return self._conn.execute(_SELECT_ALL).fetchall()
 
     def fetch_metadata(self, chat_id: int, message_id: int) -> Optional[dict]:
         """Return the topic/sender/url/protection metadata for a stored message.
@@ -1762,24 +1744,6 @@ class MessageStore:
         assert state is not None
         return state
 
-    def update_alert_digest_due(self, next_due_at_utc: int, now_utc: int) -> None:
-        """Compatibility helper from the old interval scheduler."""
-        self._conn.execute(
-            _UPDATE_ALERT_DIGEST_DUE,
-            (int(next_due_at_utc), int(now_utc)),
-        )
-        self._conn.commit()
-
-    def mark_alert_digest_sent(
-        self, next_due_at_utc: int, sent_at_utc: int, now_utc: int
-    ) -> None:
-        """Compatibility helper from the old interval scheduler."""
-        self._conn.execute(
-            _UPDATE_ALERT_DIGEST_SENT,
-            (int(next_due_at_utc), int(sent_at_utc), int(now_utc)),
-        )
-        self._conn.commit()
-
     def get_alert_digest_slot(self, slot_id: str) -> Optional[dict]:
         """Return a stored digest slot, or ``None``."""
         row = self._conn.execute(
@@ -2003,6 +1967,7 @@ class MessageStore:
                         str(model),
                         str(prompt_version),
                         str(prefilter_version),
+                        -1,  # full scan: rowids start at 1
                         int(max_attempts),
                         *filter_params,
                     ),
@@ -2048,18 +2013,22 @@ class MessageStore:
         select = (_SELECT_AI_UNPROCESSED_STEADY if steady_only else _SELECT_AI_UNPROCESSED)
         filter_sql, filter_params = _chat_filter_sql("m.chat_id", chat_ids)
         select = select.format(chat_filter=filter_sql)
+        join_params = (str(provider), str(model), str(prompt_version), str(prefilter_version))
+        if steady_only:
+            floor = self._steady_floor(
+                join_params, int(max_attempts), filter_sql, filter_params
+            )
+            where_params = (floor, int(max_attempts), *filter_params)
+        else:
+            where_params = (int(max_attempts), *filter_params)
         last_chat = _INT64_MIN
         last_message = _INT64_MIN
         while True:
             rows = self._conn.execute(
                 select,
                 (
-                    str(provider),
-                    str(model),
-                    str(prompt_version),
-                    str(prefilter_version),
-                    int(max_attempts),
-                    *filter_params,
+                    *join_params,
+                    *where_params,
                     last_chat,
                     last_message,
                     int(batch_size),
@@ -2072,6 +2041,35 @@ class MessageStore:
             last_message = int(rows[-1][1])
             if len(rows) < batch_size:
                 return
+
+    def _steady_floor(self, join_params, max_attempts, filter_sql, filter_params) -> int:
+        """Advance and return the rowid floor for one steady selection identity.
+
+        Everything at or below the returned rowid is terminal for this identity
+        (see the comment above ``_STEADY_PENDING_FROM``). The floor only moves
+        forward within a process and is reset to a full scan every
+        ``_STEADY_FULL_RESCAN_SECONDS``.
+        """
+        key = (*join_params, max_attempts, filter_sql, tuple(filter_params))
+        now = time.monotonic()
+        floor, scanned_at = self._steady_floors.get(key, (-1, None))
+        if scanned_at is None or now - scanned_at >= _STEADY_FULL_RESCAN_SECONDS:
+            floor, scanned_at = -1, now
+        first_pending = self._conn.execute(
+            _MIN_PENDING_STEADY_ROWID.format(chat_filter=filter_sql),
+            (*join_params, floor, max_attempts, *filter_params),
+        ).fetchone()[0]
+        if first_pending is None:
+            new_floor = int(
+                self._conn.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM messages"
+                ).fetchone()[0]
+            )
+        else:
+            new_floor = int(first_pending) - 1
+        new_floor = max(floor, new_floor)
+        self._steady_floors[key] = (new_floor, scanned_at)
+        return new_floor
 
     def close(self) -> None:
         """Close the connection. Safe to call more than once."""
@@ -2102,6 +2100,7 @@ class ReadOnlyMessageStore(MessageStore):
             raise FileNotFoundError(str(self._db_path))
 
         self._closed = False
+        self._steady_floors = {}
         uri = self._db_path.resolve().as_uri() + "?mode=ro"
         self._conn = sqlite3.connect(uri, uri=True)
         try:
