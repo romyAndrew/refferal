@@ -3,17 +3,11 @@
 Loads ``config/companies.yaml`` and provides alias → canonical-company lookup
 and a catalog content hash used to version the prefilter.
 
-To avoid a new runtime dependency (and any network access) the module ships a
-**strict, restricted** reader for a small YAML subset instead of PyYAML. The
-supported subset is intentionally tiny and fully validated; anything else raises
-:class:`CompanyCatalogError` with a line number. Supported syntax:
-
-* full-line comments (``# ...``) and blank lines;
-* ``version: N`` (optional) and ``companies:`` at the top level;
-* ``  - id: <id>`` starting a company (2-space indent);
-* ``    canonical: <name>`` (4-space indent);
-* ``    aliases:`` followed by ``      - <alias>`` items (6-space indent);
-* optional single/double quotes around values.
+The file is ordinary YAML read with PyYAML's safe loader. The structure is
+validated strictly: a top-level ``companies`` list (plus an optional
+``version``), each entry with exactly ``id``, ``canonical`` and a non-empty
+``aliases`` list. Anything else raises :class:`CompanyCatalogError` with a line
+number. Values are kept as plain strings (no YAML type coercion).
 
 The catalog never makes a bare brand mention a person search; it only helps
 detect alternative spellings once a person/employee cue is present.
@@ -27,6 +21,8 @@ import os
 import re
 from pathlib import Path
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import yaml
 
 from .classifier import normalize
 
@@ -94,13 +90,6 @@ _PERSON_CUE = re.compile(
 )
 
 _CUE_WINDOW = 48
-
-
-def _scalar(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        value = value[1:-1].strip()
-    return value
 
 
 def _compute_hash(companies: Sequence[Company]) -> str:
@@ -189,61 +178,87 @@ class CompaniesCatalog:
         return False
 
 
-def parse_companies(text: str) -> CompaniesCatalog:
-    """Parse the restricted YAML subset. Raises :class:`CompanyCatalogError`."""
-    companies: List[Company] = []
-    current: Optional[dict] = None
-    in_aliases = False
+def _line(node) -> int:
+    return node.start_mark.line + 1
 
-    def _finish() -> None:
-        nonlocal current
-        if current is None:
-            return
-        company_id = current["id"]
-        canonical = current["canonical"]
-        aliases = current["aliases"]
+
+def _scalar(node, what: str) -> str:
+    if not isinstance(node, yaml.ScalarNode):
+        raise CompanyCatalogError(f"companies.yaml line {_line(node)}: {what} must be a text value")
+    return str(node.value).strip()
+
+
+def parse_companies(text: str) -> CompaniesCatalog:
+    """Parse and validate the catalog. Raises :class:`CompanyCatalogError`.
+
+    The YAML is read with PyYAML's safe composer, so values stay plain strings
+    (no YAML type coercion such as ``off`` -> ``False``), and every structural
+    problem is reported with its line number.
+    """
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" line {mark.line + 1}" if mark is not None else ""
+        raise CompanyCatalogError(f"companies.yaml{where}: invalid YAML") from None
+    if root is None:
+        raise CompanyCatalogError("companies.yaml contains no companies")
+    if not isinstance(root, yaml.MappingNode):
+        raise CompanyCatalogError(f"companies.yaml line {_line(root)}: expected a mapping")
+
+    companies_node = None
+    for key_node, value_node in root.value:
+        key = _scalar(key_node, "a key")
+        if key == "version":
+            continue
+        if key == "companies":
+            companies_node = value_node
+            continue
+        raise CompanyCatalogError(f"companies.yaml line {_line(key_node)}: unexpected key {key!r}")
+    if companies_node is None or (
+        isinstance(companies_node, yaml.ScalarNode) and not companies_node.value
+    ):
+        raise CompanyCatalogError("companies.yaml contains no companies")
+    if not isinstance(companies_node, yaml.SequenceNode):
+        raise CompanyCatalogError(
+            f"companies.yaml line {_line(companies_node)}: companies must be a list"
+        )
+
+    companies: List[Company] = []
+    for entry in companies_node.value:
+        if not isinstance(entry, yaml.MappingNode):
+            raise CompanyCatalogError(
+                f"companies.yaml line {_line(entry)}: each company must be a mapping"
+            )
+        fields = {}
+        for key_node, value_node in entry.value:
+            key = _scalar(key_node, "a key")
+            if key not in ("id", "canonical", "aliases") or key in fields:
+                raise CompanyCatalogError(
+                    f"companies.yaml line {_line(key_node)}: unexpected key {key!r}"
+                )
+            fields[key] = value_node
+        company_id = _scalar(fields["id"], "id") if "id" in fields else ""
         if not company_id:
-            raise CompanyCatalogError("company entry without an id")
+            raise CompanyCatalogError(f"companies.yaml line {_line(entry)}: company entry without an id")
+        canonical = _scalar(fields["canonical"], "canonical") if "canonical" in fields else ""
         if not canonical:
             raise CompanyCatalogError(f"company {company_id!r} without a canonical name")
+        aliases_node = fields.get("aliases")
+        aliases: List[str] = []
+        if isinstance(aliases_node, yaml.SequenceNode):
+            aliases = [_scalar(item, "alias") for item in aliases_node.value]
+        elif aliases_node is not None and not (
+            isinstance(aliases_node, yaml.ScalarNode) and not aliases_node.value
+        ):
+            raise CompanyCatalogError(
+                f"companies.yaml line {_line(aliases_node)}: aliases must be a list"
+            )
+        aliases = [alias for alias in aliases if alias]
         if not aliases:
             raise CompanyCatalogError(f"company {company_id!r} without aliases")
         companies.append(Company(company_id, canonical, tuple(dict.fromkeys(aliases))))
-        current = None
 
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.rstrip("\r\n")
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if re.match(r"^version:\s*\S+\s*$", line) or line.strip() == "companies:":
-            continue
-        match = re.match(r"^  - id:\s*(.+?)\s*$", line)
-        if match:
-            _finish()
-            current = {
-                "id": _scalar(match.group(1)),
-                "canonical": None,
-                "aliases": [],
-            }
-            in_aliases = False
-            continue
-        if current is None:
-            raise CompanyCatalogError(f"companies.yaml line {lineno}: unexpected content")
-        match = re.match(r"^    canonical:\s*(.+?)\s*$", line)
-        if match:
-            current["canonical"] = _scalar(match.group(1))
-            in_aliases = False
-            continue
-        if re.match(r"^    aliases:\s*$", line):
-            in_aliases = True
-            continue
-        match = re.match(r"^      - (.+?)\s*$", line)
-        if match and in_aliases:
-            current["aliases"].append(_scalar(match.group(1)))
-            continue
-        raise CompanyCatalogError(f"companies.yaml line {lineno}: unsupported syntax")
-
-    _finish()
     if not companies:
         raise CompanyCatalogError("companies.yaml contains no companies")
     return CompaniesCatalog(companies)

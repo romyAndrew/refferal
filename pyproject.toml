@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "python-dotenv>=1.0",
+    "PyYAML>=6.0",
     # Telethon 1.x is the stable API used by this project. The patch-only range
     # keeps behavior reproducible while still allowing compatible bug fixes.
     "telethon~=1.45.0",
