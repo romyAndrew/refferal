@@ -10,9 +10,24 @@ Telegram chats ─▶ collector ─▶ SQLite ─▶ keyword prefilter ─▶ LL
                                    └──▶ python -m referral_finder.analytics ─▶ dashboard.html (hourly)
 ```
 
-**Analytics.** Business questions, metric definitions, the decision rules and the
-current (preliminary) conclusions are in **[ANALYSIS.md](ANALYSIS.md)** (Russian).
-Try the dashboard without Telegram on synthetic data:
+**Results on real data** (29 Oct – 9 Dec 2026, 12 chats, 232k messages; details
+and charts in **[ANALYSIS.md](ANALYSIS.md#4-выводы-по-реальным-данным)**, Russian):
+
+- about **5 urgent leads a day** plus 11 unclear mentions for the digest; the
+  customer's rule change on 10 Nov cut urgent alerts from 16.7 to 4.9 a day;
+- a message caught live reaches the alert chat in **~30 s**, but about half of
+  the leads (49% since 11 Nov) reached the collector 5+ minutes late, mostly by
+  hours, because it was not running at the time: **uptime, not the model, is
+  the bottleneck**;
+- one chat brings half of the leads and three bring 79%; a large chat
+  brought none in a month;
+- the LLM costs a few dollars a month (~11k requests), so keeping the broad
+  prefilter rules is cheap.
+
+![Urgent leads per day](docs/analysis/leads_daily.png)
+
+Metric definitions, pre-registered hypotheses and decision rules are in the same
+file. Try the dashboard without Telegram on synthetic data:
 
 ```
 python scripts/make_demo_db.py --out demo.db
