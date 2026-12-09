@@ -43,6 +43,8 @@ DEFAULT_LLM_MAX_OUTPUT_TOKENS = 400
 DEFAULT_LLM_CRITERIA = ""
 DEFAULT_LLM_POLL_INTERVAL = 5.0
 DEFAULT_LLM_BATCH_SIZE = 25
+# Parallel requests to the LLM provider (1 = one at a time).
+DEFAULT_LLM_CONCURRENCY = 3
 DEFAULT_LLM_MAX_ATTEMPTS = 3
 
 # Hard limit of outgoing HTTP requests per UTC calendar day (shared by
@@ -205,11 +207,14 @@ class Config:
     llm_criteria: str = DEFAULT_LLM_CRITERIA
     llm_poll_interval: float = DEFAULT_LLM_POLL_INTERVAL
     llm_batch_size: int = DEFAULT_LLM_BATCH_SIZE
+    llm_concurrency: int = DEFAULT_LLM_CONCURRENCY
     llm_max_attempts: int = DEFAULT_LLM_MAX_ATTEMPTS
     llm_max_api_requests_per_day: int = DEFAULT_LLM_MAX_API_REQUESTS_PER_DAY
     llm_bootstrap_limit: int = DEFAULT_LLM_BOOTSTRAP_LIMIT
     llm_bootstrap_enabled: bool = DEFAULT_LLM_BOOTSTRAP_ENABLED
     alerts_enabled: bool = DEFAULT_ALERTS_ENABLED
+    # Raw TEST_CHATS value (None = defaults); see selftest_chats.py.
+    test_chats: Optional[str] = None
     # Keep the bot token out of the automatic dataclass repr.
     alert_bot_token: Optional[str] = field(default=None, repr=False)
     alert_chat_id: Optional[int] = None
@@ -425,6 +430,9 @@ def load_config(
     llm_batch_size = _as_int(_get(env, "LLM_BATCH_SIZE"), DEFAULT_LLM_BATCH_SIZE)
     if llm_batch_size < 1:
         raise ConfigError("LLM_BATCH_SIZE must be at least 1")
+    llm_concurrency = _as_int(_get(env, "LLM_CONCURRENCY"), DEFAULT_LLM_CONCURRENCY)
+    if not 1 <= llm_concurrency <= 10:
+        raise ConfigError("LLM_CONCURRENCY must be between 1 and 10")
     llm_max_attempts = _as_int(
         _get(env, "LLM_MAX_ATTEMPTS"), DEFAULT_LLM_MAX_ATTEMPTS
     )
@@ -452,6 +460,7 @@ def load_config(
     chats = parse_chats_file(chats_path)
 
     return Config(
+        test_chats=env.get("TEST_CHATS"),
         api_id=api_id,
         api_hash=api_hash,
         session_path=session_path,
@@ -476,6 +485,7 @@ def load_config(
         llm_criteria=(_get(env, "LLM_CRITERIA") or DEFAULT_LLM_CRITERIA),
         llm_poll_interval=llm_poll_interval,
         llm_batch_size=llm_batch_size,
+        llm_concurrency=llm_concurrency,
         llm_max_attempts=llm_max_attempts,
         llm_max_api_requests_per_day=llm_max_api_requests_per_day,
         llm_bootstrap_limit=llm_bootstrap_limit,

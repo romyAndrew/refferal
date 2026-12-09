@@ -63,6 +63,9 @@ class MessageWriter:
         # Optional post-persist callback (e.g. classification). It runs in this
         # single writer task; failures are logged and never break ingestion.
         self._on_saved = on_saved
+        # Cheap "new data stored" signals (e.g. wake the AI worker). Called with
+        # no arguments after every successful write; failures are logged.
+        self._listeners: list = []
         self._queue: "asyncio.Queue[object]" = asyncio.Queue(maxsize=maxsize)
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
@@ -77,6 +80,17 @@ class MessageWriter:
         self.saved = 0
         self.duplicates = 0
         self.errors = 0
+
+    def add_listener(self, callback) -> None:
+        """Call ``callback()`` after each successful write (never with data)."""
+        self._listeners.append(callback)
+
+    def _signal_listeners(self) -> None:
+        for callback in tuple(self._listeners):
+            try:
+                callback()
+            except Exception:
+                logger.exception("Writer listener failed")
 
     @property
     def pending(self) -> int:
@@ -263,6 +277,8 @@ class MessageWriter:
             )
             return
         self._notify_saved(messages)
+        if inserted:
+            self._signal_listeners()
         self.saved += inserted
         self.duplicates += duplicates
         logger.info(
@@ -283,6 +299,7 @@ class MessageWriter:
 
         self._notify_saved((message,))
         if inserted:
+            self._signal_listeners()
             self.saved += 1
             logger.info("Stored message")
         else:

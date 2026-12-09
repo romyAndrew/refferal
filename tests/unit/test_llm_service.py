@@ -11,8 +11,11 @@ from referral_finder.llm import (
     STATUS_PREFILTER_SKIPPED,
     STATUS_SAVED,
     STATUS_STORAGE_ERROR,
+    STATUS_TRANSIENT,
     AnalysisResult,
     FakeProvider,
+    LLMConfigError,
+    LLMConnectionError,
     LLMRateLimitError,
     LLMRequest,
     LLMResponseError,
@@ -22,6 +25,7 @@ from referral_finder.llm import (
 )
 from referral_finder.llm.deepseek import DeepSeekProvider, HttpResponse
 from referral_finder.llm.versioning import effective_analysis_version
+from referral_finder.prefilter import effective_prefilter_version
 from referral_finder.models import IncomingMessage
 from referral_finder.scrubbing import scrub
 from referral_finder.storage import MessageStore
@@ -405,9 +409,40 @@ async def test_same_message_different_provider_stores_separate_results(tmp_path)
         (LLMTimeoutError("t"), "timeout"),
         (LLMRateLimitError("r"), "rate_limit"),
         (LLMServerError("s"), "server_error"),
+        (LLMConnectionError("c"), "connection_error"),
+        (LLMConfigError("auth"), "config_error"),
     ],
 )
-async def test_transient_provider_errors_are_recorded_as_failures(
+async def test_transient_provider_errors_do_not_use_up_attempts(
+    tmp_path, error, expected_code
+):
+    """An outage must not burn a message's retries: nothing is stored."""
+    with MessageStore(tmp_path / "m.db") as store:
+        seed(store, 1, MATCHING)
+        provider = FakeProvider(handler=lambda request: error)
+        service = MessageAnalysisService(store, provider, enabled=True)
+
+        for _ in range(5):
+            outcome = await service.analyze(CHAT, 1, MATCHING)
+            assert outcome.status == STATUS_TRANSIENT
+            assert outcome.error == expected_code
+        assert store.get_ai_analysis(CHAT, 1, "fake", "fake-model", eff(provider)) is None
+        # The prefilter decision is still recorded; the message stays pending.
+        assert store.count_ai_unprocessed(
+            "fake", "fake-model", eff(provider), prefilter_version=effective_prefilter_version()
+        ) == 1
+
+
+@pytest.mark.parametrize(
+    "error, expected_code",
+    [
+        (LLMTimeoutError("t"), "timeout"),
+        (LLMRateLimitError("r"), "rate_limit"),
+        (LLMServerError("s"), "server_error"),
+        (LLMConnectionError("c"), "connection_error"),
+    ],
+)
+async def test_transient_errors_are_recorded_when_counting_is_requested(
     tmp_path, error, expected_code
 ):
     with MessageStore(tmp_path / "m.db") as store:
@@ -415,7 +450,7 @@ async def test_transient_provider_errors_are_recorded_as_failures(
         provider = FakeProvider(handler=lambda request: error)
         service = MessageAnalysisService(store, provider, enabled=True)
 
-        outcome = await service.analyze(CHAT, 1, MATCHING)
+        outcome = await service.analyze(CHAT, 1, MATCHING, count_transient_failure=True)
 
         assert outcome.status == "error"
         assert outcome.error == expected_code

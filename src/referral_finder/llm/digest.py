@@ -337,6 +337,7 @@ class AlertDigestWorker:
         clock: Optional[Callable[[], int]] = None,
         wait: Optional[Callable[[], Awaitable[None]]] = None,
         title: str = DEFAULT_DIGEST_TITLE,
+        test_chats=None,
         interval_hours: Optional[float] = None,
     ):
         if max_chars < 1:
@@ -353,6 +354,8 @@ class AlertDigestWorker:
         self._clock = clock or (lambda: int(time.time()))
         self._wait = wait or self._default_wait
         self._title = title
+        # The owner's own test chats never appear in the digest.
+        self._test_chats = test_chats
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
 
@@ -454,6 +457,11 @@ class AlertDigestWorker:
         pending = self._store.fetch_alert_digest_pending(
             lower, slot.period_end_utc, DIGEST_CATEGORIES
         )
+        if self._test_chats:
+            pending = [
+                row for row in pending
+                if not self._test_chats.matches(row.get("chat_id"), row.get("chat_title"))
+            ]
         followup = next_slot_after(slot.slot_end_utc)
 
         if not pending:

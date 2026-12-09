@@ -26,6 +26,7 @@ from ..storage import MessageStore
 from .base import (
     LLMBudgetExceededError,
     LLMConfigError,
+    LLMConnectionError,
     LLMError,
     LLMProvider,
     LLMRateLimitError,
@@ -56,6 +57,11 @@ STATUS_DUPLICATE = "duplicate"
 STATUS_INVALID = "invalid"
 STATUS_STORAGE_ERROR = "storage_error"
 STATUS_BUDGET_EXHAUSTED = "budget_exhausted"
+# The provider was unreachable or temporarily refused (timeout, connection,
+# rate limit, 5xx, authentication). Nothing is stored and no attempt is
+# counted, so a network or provider outage can never use up a message's
+# retries; the worker pauses with a growing delay instead.
+STATUS_TRANSIENT = "transient_error"
 
 # Short, non-sensitive error codes (no text, no identifiers).
 _ERROR_TIMEOUT = "timeout"
@@ -63,6 +69,7 @@ _ERROR_RATE_LIMIT = "rate_limit"
 _ERROR_SERVER = "server_error"
 _ERROR_CONFIG = "config_error"
 _ERROR_PROVIDER = "provider_error"
+_ERROR_CONNECTION = "connection_error"
 _ERROR_INVALID_RESPONSE = "invalid_response"
 _ERROR_INVALID_RESULT = "invalid_result"
 _ERROR_STORAGE = "storage_error"
@@ -111,6 +118,7 @@ class MessageAnalysisService:
         text: str,
         *,
         bypass_prefilter: bool = False,
+        count_transient_failure: bool = False,
     ) -> AnalysisOutcome:
         """Analyse one message and persist the outcome.
 
@@ -120,6 +128,12 @@ class MessageAnalysisService:
         (and no prefilter decision is recorded), but the text is still scrubbed
         before the provider sees it. This is used by the fixed bootstrap
         snapshot, which is deliberately evaluated in full.
+
+        Transient provider failures (timeout, connection, rate limit, server
+        error, authentication) return :data:`STATUS_TRANSIENT` without storing
+        anything, unless ``count_transient_failure=True``: the worker sets it
+        for a message that keeps failing on its own, so a single poisoned
+        message still ends up recorded as an ordinary failed attempt.
         """
         if not self._enabled:
             return AnalysisOutcome(STATUS_DISABLED)
@@ -145,21 +159,33 @@ class MessageAnalysisService:
 
         try:
             result = await self._provider.analyze(request)
-        except LLMTimeoutError:
+        except (
+            LLMTimeoutError,
+            LLMConnectionError,
+            LLMRateLimitError,
+            LLMServerError,
+            LLMConfigError,
+        ) as exc:
+            code = {
+                LLMTimeoutError: _ERROR_TIMEOUT,
+                LLMConnectionError: _ERROR_CONNECTION,
+                LLMRateLimitError: _ERROR_RATE_LIMIT,
+                LLMServerError: _ERROR_SERVER,
+                LLMConfigError: _ERROR_CONFIG,
+            }[next(t for t in type(exc).__mro__ if t in (
+                LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
+                LLMServerError, LLMConfigError,
+            ))]
+            if not count_transient_failure:
+                return AnalysisOutcome(
+                    STATUS_TRANSIENT,
+                    matched=True,
+                    prefilter_rules=gate.rule_ids,
+                    scrub_rules=scrubbed.rule_ids,
+                    error=code,
+                )
             return self._store_failure(
-                chat_id, message_id, STATUS_ERROR, _ERROR_TIMEOUT, gate.rule_ids, scrubbed.rule_ids
-            )
-        except LLMRateLimitError:
-            return self._store_failure(
-                chat_id, message_id, STATUS_ERROR, _ERROR_RATE_LIMIT, gate.rule_ids, scrubbed.rule_ids
-            )
-        except LLMServerError:
-            return self._store_failure(
-                chat_id, message_id, STATUS_ERROR, _ERROR_SERVER, gate.rule_ids, scrubbed.rule_ids
-            )
-        except LLMConfigError:
-            return self._store_failure(
-                chat_id, message_id, STATUS_ERROR, _ERROR_CONFIG, gate.rule_ids, scrubbed.rule_ids
+                chat_id, message_id, STATUS_ERROR, code, gate.rule_ids, scrubbed.rule_ids
             )
         except LLMResponseError:
             return self._store_failure(

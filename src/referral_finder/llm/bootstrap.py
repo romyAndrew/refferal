@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Awaitable, Callable, List, Optional, Sequence, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..config import (
     DEFAULT_LLM_BATCH_SIZE,
@@ -40,13 +40,32 @@ from ..config import (
 from ..prefilter import effective_prefilter_version
 from ..storage import DEFAULT_MAX_ATTEMPTS, MessageStore
 from .base import LLMProvider
-from .service import STATUS_BUDGET_EXHAUSTED, MessageAnalysisService
+from .service import (
+    STATUS_BUDGET_EXHAUSTED,
+    STATUS_DUPLICATE,
+    STATUS_SAVED,
+    STATUS_TRANSIENT,
+    MessageAnalysisService,
+)
 from .versioning import effective_analysis_version
 
 logger = logging.getLogger(__name__)
 
 # A row is (chat_id, message_id, text).
 PendingRow = Tuple[int, int, Optional[str]]
+
+# Parallel provider calls per batch. Each call is an HTTP request in a worker
+# thread; SQLite access stays on the event loop.
+DEFAULT_LLM_CONCURRENCY = 3
+# Pause (seconds) after consecutive cycles that hit a provider outage
+# (timeout, connection, rate limit, 5xx, auth). The last value repeats.
+DEFAULT_TRANSIENT_BACKOFF = (30.0, 60.0, 120.0, 300.0)
+# A message that keeps failing transiently while others succeed is recorded as
+# an ordinary failed attempt after this many tries, so it cannot block forever.
+DEFAULT_TRANSIENT_CAP = 20
+
+# Outcomes that prove the provider answered (used to end a backoff).
+_PROVIDER_ANSWERED = frozenset({STATUS_SAVED, STATUS_DUPLICATE, "invalid", "error"})
 
 
 class BootstrapSteadyWorker:
@@ -69,6 +88,9 @@ class BootstrapSteadyWorker:
         clock: Optional[Callable[[], int]] = None,
         bootstrap_enabled: bool = True,
         notifier=None,
+        concurrency: int = DEFAULT_LLM_CONCURRENCY,
+        transient_backoff: Sequence[float] = DEFAULT_TRANSIENT_BACKOFF,
+        transient_cap: int = DEFAULT_TRANSIENT_CAP,
     ):
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
@@ -78,6 +100,10 @@ class BootstrapSteadyWorker:
             raise ValueError("max_attempts must be at least 1")
         if bootstrap_limit < 1:
             raise ValueError("bootstrap_limit must be at least 1")
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
+        if not transient_backoff or min(transient_backoff) <= 0:
+            raise ValueError("transient_backoff must contain positive delays")
 
         self._store = store
         self._provider = provider
@@ -104,13 +130,21 @@ class BootstrapSteadyWorker:
         )
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
         self._snapshotted = False
         self._bootstrap_done = False
+        self._concurrency = int(concurrency)
+        self._transient_backoff = tuple(float(delay) for delay in transient_backoff)
+        self._transient_cap = int(transient_cap)
+        self._transient_counts: Dict[Tuple[int, int], int] = {}
+        self._backoff_level = 0
+        self._more_pending = False
 
         # Diagnostics (no secrets, no message text).
         self.bootstrap_processed = 0
         self.steady_processed = 0
         self.cycles = 0
+        self.transient_errors = 0
         self.last_error: Optional[str] = None
 
     @property
@@ -120,6 +154,23 @@ class BootstrapSteadyWorker:
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    @property
+    def backoff_seconds(self) -> float:
+        """Current pause after a provider outage (0 when the provider is up)."""
+        if self._backoff_level == 0:
+            return 0.0
+        index = min(self._backoff_level, len(self._transient_backoff)) - 1
+        return self._transient_backoff[index]
+
+    def wake(self) -> None:
+        """Start the next cycle now instead of after the poll interval.
+
+        Called by the message writer after it stores new messages, so a fresh
+        message is analysed within milliseconds instead of up to one poll
+        interval later. Ignored during an outage backoff.
+        """
+        self._wake.set()
 
     @property
     def bootstrap_done(self) -> bool:
@@ -196,6 +247,9 @@ class BootstrapSteadyWorker:
         if not self._bootstrap_enabled:
             self._bootstrap_done = True
         while not self._stop.is_set():
+            # Messages stored while this cycle runs set the event again and
+            # trigger the next cycle immediately.
+            self._wake.clear()
             try:
                 if not self._bootstrap_done:
                     await self._run_bootstrap_cycle()
@@ -225,18 +279,10 @@ class BootstrapSteadyWorker:
         if not batch:
             self._finish_bootstrap()
             return
-        for chat_id, message_id, text in batch:
-            if self._stop.is_set():
-                return
-            outcome = await self._service.analyze(
-                chat_id, message_id, text, bypass_prefilter=True
-            )
-            await self._notify(chat_id, message_id, outcome)
-            if outcome.status == STATUS_BUDGET_EXHAUSTED:
-                # Keep the phase: nothing is deleted and no attempt is recorded,
-                # so the item stays queued for the next UTC day.
-                return
-            self.bootstrap_processed += 1
+        # On budget exhaustion the phase is kept: nothing is deleted and no
+        # attempt is recorded, so the item stays queued for the next UTC day.
+        result = await self._process(batch, bypass_prefilter=True)
+        self._more_pending = result == "ok" and len(batch) >= self._batch_size
 
     def _bootstrap_batch(self) -> List[PendingRow]:
         for chunk in self._store.iter_ai_bootstrap(
@@ -267,14 +313,92 @@ class BootstrapSteadyWorker:
     async def _run_steady_cycle(self) -> None:
         """Analyse one steady batch (prefilter + catalog, high-water mark)."""
         batch = self._steady_batch()
-        for chat_id, message_id, text in batch:
+        if not batch:
+            self._more_pending = False
+            return
+        result = await self._process(batch, bypass_prefilter=False)
+        self._more_pending = result == "ok" and len(batch) >= self._batch_size
+
+    # --- shared processing ---------------------------------------------------
+
+    async def _analyze_row(self, row: PendingRow, bypass_prefilter: bool):
+        chat_id, message_id, text = row
+        key = (int(chat_id), int(message_id))
+        give_up = self._transient_counts.get(key, 0) >= self._transient_cap
+        outcome = await self._service.analyze(
+            chat_id,
+            message_id,
+            text,
+            bypass_prefilter=bypass_prefilter,
+            count_transient_failure=give_up,
+        )
+        if outcome.status == STATUS_TRANSIENT:
+            self._transient_counts[key] = self._transient_counts.get(key, 0) + 1
+        else:
+            self._transient_counts.pop(key, None)
+        await self._notify(chat_id, message_id, outcome)
+        return outcome
+
+    async def _process(self, batch: Sequence[PendingRow], *, bypass_prefilter: bool) -> str:
+        """Analyse ``batch`` with up to ``concurrency`` parallel provider calls.
+
+        Returns ``"ok"``, ``"budget"`` (daily budget exhausted), ``"transient"``
+        (provider outage: the worker pauses with a growing delay) or
+        ``"stopped"``. Alerts are sent per message as soon as it is analysed.
+        """
+        answered = False
+        for start in range(0, len(batch), self._concurrency):
             if self._stop.is_set():
-                return
-            outcome = await self._service.analyze(chat_id, message_id, text)
-            await self._notify(chat_id, message_id, outcome)
-            if outcome.status == STATUS_BUDGET_EXHAUSTED:
-                return
-            self.steady_processed += 1
+                return "stopped"
+            chunk = batch[start:start + self._concurrency]
+            results = await asyncio.gather(
+                *(self._analyze_row(row, bypass_prefilter) for row in chunk),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            statuses = [outcome.status for outcome in results]
+            processed = sum(
+                1 for status in statuses
+                if status not in (STATUS_BUDGET_EXHAUSTED, STATUS_TRANSIENT)
+            )
+            if bypass_prefilter:
+                self.bootstrap_processed += processed
+            else:
+                self.steady_processed += processed
+            chunk_answered = any(status in _PROVIDER_ANSWERED for status in statuses)
+            answered = answered or chunk_answered
+            if STATUS_BUDGET_EXHAUSTED in statuses:
+                return "budget"
+            if STATUS_TRANSIENT in statuses:
+                self.transient_errors += statuses.count(STATUS_TRANSIENT)
+                if not chunk_answered:
+                    # Nothing in this chunk got an answer: treat it as an
+                    # outage and pause. If other requests did succeed, only
+                    # the failing message is affected; keep going without a
+                    # pause so one bad message never slows the whole queue.
+                    self._enter_backoff(
+                        next(o.error for o in results if o.status == STATUS_TRANSIENT)
+                    )
+                    return "transient"
+        if answered:
+            self._leave_backoff()
+        return "ok"
+
+    def _enter_backoff(self, error: Optional[str]) -> None:
+        self._backoff_level += 1
+        self._more_pending = False
+        logger.warning(
+            "AI provider unavailable (%s); pausing analysis for %d s.",
+            error or "error",
+            int(self.backoff_seconds),
+        )
+
+    def _leave_backoff(self) -> None:
+        if self._backoff_level:
+            logger.info("AI provider is available again; analysis resumed.")
+        self._backoff_level = 0
 
     async def _notify(self, chat_id, message_id, outcome) -> None:
         """Best-effort alert for a successful analysis; never breaks the phase."""
@@ -338,10 +462,27 @@ class BootstrapSteadyWorker:
         await self._wait()
 
     async def _default_wait(self) -> None:
-        """Sleep for the poll interval, waking early on stop."""
+        """Wait before the next cycle.
+
+        * provider outage: the backoff delay; new messages do not shorten it;
+        * a full batch was just processed: no wait, the queue is drained first;
+        * otherwise: the poll interval, ended early by :meth:`wake` or stop.
+        """
         if self._stop.is_set():
             return
-        try:
-            await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval)
-        except asyncio.TimeoutError:
+        if self._backoff_level:
+            timeout = self.backoff_seconds
+            events = (self._stop,)
+        elif self._more_pending:
+            await asyncio.sleep(0)
             return
+        else:
+            timeout = self._poll_interval
+            events = (self._stop, self._wake)
+        waiters = [asyncio.ensure_future(event.wait()) for event in events]
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)

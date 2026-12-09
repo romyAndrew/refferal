@@ -23,6 +23,7 @@ FROM message_notifications
 WHERE status = 'failed'
   AND attempts < ?
   AND updated_at_utc <= ?
+  AND created_at_utc >= ?
 ORDER BY updated_at_utc, chat_id, message_id
 LIMIT ?
 """
@@ -73,10 +74,10 @@ INSERT INTO message_notifications (
     chat_id, message_id, category, status, attempts, error,
     created_at_utc, updated_at_utc, sent_at_utc
 )
-VALUES (?, ?, ?, 'failed', 1, ?, ?, ?, NULL)
+VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, NULL)
 ON CONFLICT(chat_id, message_id, category) DO UPDATE SET
     status = 'failed',
-    attempts = message_notifications.attempts + 1,
+    attempts = message_notifications.attempts + excluded.attempts,
     error = excluded.error,
     updated_at_utc = excluded.updated_at_utc,
     sent_at_utc = NULL
@@ -215,12 +216,18 @@ class AlertsMixin:
         return stored is not None and stored["status"] == "sent"
 
     def list_failed_notifications(
-        self, updated_before_utc: int, max_attempts: int, limit: int = 25
+        self,
+        updated_before_utc: int,
+        max_attempts: int,
+        limit: int = 25,
+        *,
+        created_after_utc: int = 0,
     ) -> list:
         """Return retryable failed alerts that have not exceeded the cap.
 
         Rows are never deleted by this query; the caller re-sends and then
-        records either a confirmed success or another failure.
+        records either a confirmed success or another failure. Alerts first
+        created before ``created_after_utc`` are no longer retried.
         """
         return [
             {
@@ -233,7 +240,7 @@ class AlertsMixin:
             }
             for row in self._conn.execute(
                 _SELECT_FAILED_NOTIFICATIONS,
-                (int(max_attempts), int(updated_before_utc), int(limit)),
+                (int(max_attempts), int(updated_before_utc), int(created_after_utc), int(limit)),
             ).fetchall()
         ]
 
@@ -327,6 +334,51 @@ class AlertsMixin:
         )
         self._conn.commit()
 
+    def mark_notification_suppressed(
+        self, chat_id, message_id, category, at_utc: Optional[int] = None
+    ) -> None:
+        """Record that an alert was deliberately not sent (duplicate author).
+
+        Creates the row, or turns a ``pending`` marker into ``suppressed``; a
+        ``sent`` or ``failed`` row is never changed.
+        """
+        now = int(time.time() if at_utc is None else at_utc)
+        self._conn.execute(
+            """
+            INSERT INTO message_notifications (
+                chat_id, message_id, category, status, attempts, error,
+                created_at_utc, updated_at_utc, sent_at_utc
+            )
+            VALUES (?, ?, ?, 'suppressed', 0, NULL, ?, ?, NULL)
+            ON CONFLICT(chat_id, message_id, category) DO UPDATE SET
+                status = 'suppressed',
+                updated_at_utc = excluded.updated_at_utc
+            WHERE message_notifications.status = 'pending'
+            """,
+            (int(chat_id), int(message_id), str(category), now, now),
+        )
+        self._conn.commit()
+
+    def sender_alerted_since(
+        self, sender_id: int, since_utc: int, category: str = "referral_request"
+    ) -> bool:
+        """True if an alert for this sender (any chat) was sent since ``since_utc``."""
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM message_notifications AS n
+            JOIN messages AS m
+                ON m.chat_id = n.chat_id AND m.message_id = n.message_id
+            WHERE n.status = 'sent'
+              AND n.category = ?
+              AND n.sent_at_utc >= ?
+              AND m.sender_id = ?
+            LIMIT 1
+            """,
+            (str(category), int(since_utc), int(sender_id)),
+        ).fetchone()
+        return row is not None
+
     def mark_notification_failed(
         self,
         chat_id,
@@ -334,8 +386,13 @@ class AlertsMixin:
         category,
         error: str,
         failed_at_utc: Optional[int] = None,
+        count_attempt: bool = True,
     ) -> None:
-        """Persist a failed alert attempt; a previously sent row is preserved."""
+        """Persist a failed alert attempt; a previously sent row is preserved.
+
+        ``count_attempt=False`` (transient network/server failures) records the
+        error and the time without moving the attempt counter.
+        """
         now = int(time.time() if failed_at_utc is None else failed_at_utc)
         self._conn.execute(
             _MARK_NOTIFICATION_FAILED,
@@ -343,6 +400,7 @@ class AlertsMixin:
                 int(chat_id),
                 int(message_id),
                 str(category),
+                1 if count_attempt else 0,
                 str(error),
                 now,
                 now,

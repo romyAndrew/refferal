@@ -15,6 +15,7 @@ from referral_finder.llm import (
     LLMResponseError,
     LLMServerError,
     LLMTimeoutError,
+    KeepAliveHttpTransport,
     UrllibHttpTransport,
 )
 from referral_finder.scrubbing import scrub
@@ -96,8 +97,16 @@ def test_api_key_is_required():
         DeepSeekProvider(api_key="", budget=AllowAllBudget())
 
 
-def test_default_transport_is_std_lib_and_constructs_offline():
+def test_default_transport_is_keep_alive_and_constructs_offline(monkeypatch):
     # Constructing the provider must not open a socket or resolve DNS.
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    p = DeepSeekProvider(api_key=API_KEY, budget=AllowAllBudget())
+    assert isinstance(p._transport, KeepAliveHttpTransport)
+
+
+def test_default_transport_falls_back_to_urllib_behind_a_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
     p = DeepSeekProvider(api_key=API_KEY, budget=AllowAllBudget())
     assert isinstance(p._transport, UrllibHttpTransport)
 

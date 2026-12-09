@@ -207,7 +207,9 @@ class MessagesMixin:
         """Return source text/link/chat metadata for an urgent alert."""
         row = self._conn.execute(
             "SELECT date_utc, text, message_url, topic_title, chat_title, "
-            "chat_username FROM messages WHERE chat_id = ? AND message_id = ?",
+            "chat_username, sender_id, sender_kind, sender_username, "
+            "sender_display_name, sender_first_name, sender_last_name "
+            "FROM messages WHERE chat_id = ? AND message_id = ?",
             (int(chat_id), int(message_id)),
         ).fetchone()
         if row is None:
@@ -219,4 +221,10 @@ class MessagesMixin:
             "topic_title": row[3],
             "chat_title": row[4],
             "chat_username": row[5],
+            "sender_id": row[6],
+            "sender_kind": row[7],
+            "sender_username": row[8],
+            "sender_display_name": row[9],
+            "sender_first_name": row[10],
+            "sender_last_name": row[11],
         }

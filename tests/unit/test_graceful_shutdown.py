@@ -170,3 +170,56 @@ asyncio.run(main._run_with_sigterm(None))
 
     assert proc.returncode == 0, stderr
     assert "CLEANED" in stdout
+
+
+async def test_lost_connection_restarts_with_growing_pauses(monkeypatch):
+    """A network failure restarts the app in-process instead of exiting."""
+    runs = []
+    pauses = []
+
+    async def fake_run(_config):
+        runs.append(1)
+        if len(runs) <= 4:
+            raise ConnectionError("Connection to Telegram failed 10 time(s)")
+        raise asyncio.CancelledError  # stop the loop for the test
+
+    async def fake_sleep(delay):
+        pauses.append(delay)
+
+    monkeypatch.setattr(main_module, "_run", fake_run)
+    with pytest.raises(asyncio.CancelledError):
+        await main_module._supervise(object(), sleep=fake_sleep, clock=lambda: 0.0,
+                                     backoff=(10, 30, 60))
+    assert len(runs) == 5
+    assert pauses == [10, 30, 60, 60]
+
+
+async def test_long_healthy_run_resets_the_pause(monkeypatch):
+    times = iter([0, 5, 1000, 2000, 2001, 2002])
+    pauses = []
+    calls = []
+
+    async def fake_run(_config):
+        calls.append(1)
+        if len(calls) == 3:
+            raise asyncio.CancelledError
+        raise OSError("network unreachable")
+
+    async def fake_sleep(delay):
+        pauses.append(delay)
+
+    monkeypatch.setattr(main_module, "_run", fake_run)
+    with pytest.raises(asyncio.CancelledError):
+        await main_module._supervise(object(), sleep=fake_sleep, clock=lambda: next(times),
+                                     backoff=(10, 30, 60))
+    # 1st run lasted 5 s -> 10 s pause; 2nd ran 1000 s (healthy) -> reset to 10 s.
+    assert pauses == [10, 10]
+
+
+async def test_configuration_errors_are_not_retried(monkeypatch):
+    async def fake_run(_config):
+        raise ValueError("bad setting")
+
+    monkeypatch.setattr(main_module, "_run", fake_run)
+    with pytest.raises(ValueError):
+        await main_module._supervise(object(), sleep=lambda d: asyncio.sleep(0))

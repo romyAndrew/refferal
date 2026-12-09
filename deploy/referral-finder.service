@@ -3,8 +3,11 @@ Description=Telegram Referral Finder
 Documentation=file:/opt/referral-finder/deploy/README.md
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up restarting: an outage longer than a few restarts must not leave
+# the service dead. Network loss is handled inside the program; systemd only
+# restarts after a crash, with a growing pause (RestartSteps needs systemd 254+,
+# older versions ignore it and use the fixed RestartSec).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -21,6 +24,8 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/flock -n /run/referral-finder/app.lock /opt/referral-finder/.venv/bin/python -m referral_finder
 Restart=always
 RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=300
 TimeoutStopSec=180
 RuntimeDirectory=referral-finder
 RuntimeDirectoryMode=0700

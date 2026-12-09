@@ -59,13 +59,28 @@ def parse_chat_ids(chats: Iterable[str]) -> Tuple[int, ...]:
     return tuple(ids)
 
 
+# Telethon reconnect policy (see create_client).
+TELEGRAM_CONNECTION_RETRIES = 10
+TELEGRAM_RETRY_DELAY = 5
+
+
 def create_client(config: Config) -> TelegramClient:
     """Create a Telethon client from the configuration.
 
     This only constructs the client (and its local session file); it does not
     connect to Telegram or authorize the account.
     """
-    return TelegramClient(str(config.session_path), config.api_id, config.api_hash)
+    # Telethon reconnects on its own after short drops. A few more, slower
+    # attempts than the default (5 x 1 s) ride out a typical Wi-Fi/router
+    # blip without a full restart; after that the application supervisor
+    # restarts with a growing pause (see __main__._supervise).
+    return TelegramClient(
+        str(config.session_path),
+        config.api_id,
+        config.api_hash,
+        connection_retries=TELEGRAM_CONNECTION_RETRIES,
+        retry_delay=TELEGRAM_RETRY_DELAY,
+    )
 
 
 def new_message_builder(chat_ids: Iterable[int]) -> events.NewMessage:
@@ -403,6 +418,11 @@ class TelegramRunner:
         # whose history sync did not complete.
         if self._history_sync and self._store is not None and self._writer is not None:
             self._history_results = tuple(await self.sync_history())
+
+    @property
+    def writer(self):
+        """The single message writer (listeners can subscribe to new data)."""
+        return self._writer
 
     async def sync_history(self):
         """Run bounded history reconciliation for the configured chats."""
