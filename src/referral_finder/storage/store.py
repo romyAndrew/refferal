@@ -27,6 +27,7 @@ from .schema import (
     _REPORT_REQUIRED_SCHEMA,
     _SCHEMA,
     _SYNC_SCHEMA,
+    _UNPURGED_INDEX,
 )
 from .ai import AiMixin
 from .alerts import AlertsMixin
@@ -63,6 +64,7 @@ class MessageStore(MessagesMixin, ClassificationsMixin, AiMixin, AlertsMixin):
         # Migrate the message table (add missing columns) and create the
         # checkpoint table on existing databases too (no data loss).
         self._migrate_messages()
+        self._conn.execute(_UNPURGED_INDEX)
         self._conn.execute(_SYNC_SCHEMA)
         self._conn.execute(_CLASSIFICATION_SCHEMA)
         self._conn.execute(_CLASSIFICATION_INDEX)

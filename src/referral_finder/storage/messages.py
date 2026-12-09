@@ -38,6 +38,8 @@ UPDATE messages SET
     chat_title          = COALESCE(chat_title, ?),
     chat_username       = COALESCE(chat_username, ?)
 WHERE chat_id = ? AND message_id = ?
+  -- Never refill personal data that the retention job removed on purpose.
+  AND purged_at_utc IS NULL
 """
 
 _SELECT_ONE = """
@@ -76,6 +78,35 @@ VALUES (?, ?, ?)
 ON CONFLICT(chat_id) DO UPDATE SET
     last_message_id = excluded.last_message_id,
     updated_at_utc = excluded.updated_at_utc
+"""
+
+
+_SELECT_PURGE_BATCH = """
+SELECT rowid, chat_id, message_id
+FROM messages
+WHERE date_utc < ? AND purged_at_utc IS NULL
+ORDER BY date_utc
+LIMIT ?
+"""
+
+_PURGE_MESSAGE = """
+UPDATE messages SET
+    text_purged         = CASE WHEN text IS NOT NULL THEN 1 ELSE text_purged END,
+    text                = NULL,
+    sender_id           = NULL,
+    sender_username     = NULL,
+    sender_first_name   = NULL,
+    sender_last_name    = NULL,
+    sender_display_name = NULL,
+    message_url         = NULL,
+    purged_at_utc       = ?
+WHERE rowid = ?
+"""
+
+# The model's explanation may paraphrase or quote the message.
+_PURGE_EXPLANATION = """
+UPDATE message_ai_analysis SET explanation = NULL
+WHERE chat_id = ? AND message_id = ? AND explanation IS NOT NULL
 """
 
 
@@ -179,6 +210,27 @@ class MessagesMixin:
         if row is None:
             return None
         return dict(zip(_METADATA_COLUMNS, row))
+
+    def purge_messages_before(self, cutoff_utc: int, now_utc: int, limit: int = 2000) -> int:
+        """Anonymise up to ``limit`` messages written before ``cutoff_utc``.
+
+        Text, author fields and the message link are removed and the model's
+        explanation is cleared; ids, dates, chat and categories stay, so the
+        dashboard keeps its history and the row still blocks re-import by the
+        history sync. Freed content is overwritten (``secure_delete``).
+        Returns the number of anonymised rows (0 when nothing is left).
+        """
+        rows = self._conn.execute(_SELECT_PURGE_BATCH, (int(cutoff_utc), int(limit))).fetchall()
+        if not rows:
+            return 0
+        self._conn.execute("PRAGMA secure_delete = ON")
+        try:
+            with self._conn:
+                self._conn.executemany(_PURGE_MESSAGE, [(int(now_utc), row[0]) for row in rows])
+                self._conn.executemany(_PURGE_EXPLANATION, [(row[1], row[2]) for row in rows])
+        finally:
+            self._conn.execute("PRAGMA secure_delete = OFF")
+        return len(rows)
 
     def get_checkpoint(self, chat_id: int) -> Optional[int]:
         """Return the last fully reconciled message ID for ``chat_id``.

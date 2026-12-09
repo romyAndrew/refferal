@@ -215,6 +215,9 @@ class Config:
     alerts_enabled: bool = DEFAULT_ALERTS_ENABLED
     # Raw TEST_CHATS value (None = defaults); see selftest_chats.py.
     test_chats: Optional[str] = None
+    # Days to keep message text and author data (0 = keep forever). load_config
+    # defaults to 50 (RETENTION_DAYS); a Config built in code keeps everything.
+    retention_days: int = 0
     # Keep the bot token out of the automatic dataclass repr.
     alert_bot_token: Optional[str] = field(default=None, repr=False)
     alert_chat_id: Optional[int] = None
@@ -430,6 +433,9 @@ def load_config(
     llm_batch_size = _as_int(_get(env, "LLM_BATCH_SIZE"), DEFAULT_LLM_BATCH_SIZE)
     if llm_batch_size < 1:
         raise ConfigError("LLM_BATCH_SIZE must be at least 1")
+    retention_days = _as_int(_get(env, "RETENTION_DAYS"), 50)
+    if retention_days < 0:
+        raise ConfigError("RETENTION_DAYS must not be negative (0 disables retention)")
     llm_concurrency = _as_int(_get(env, "LLM_CONCURRENCY"), DEFAULT_LLM_CONCURRENCY)
     if not 1 <= llm_concurrency <= 10:
         raise ConfigError("LLM_CONCURRENCY must be between 1 and 10")
@@ -461,6 +467,7 @@ def load_config(
 
     return Config(
         test_chats=env.get("TEST_CHATS"),
+        retention_days=retention_days,
         api_id=api_id,
         api_hash=api_hash,
         session_path=session_path,

@@ -20,6 +20,7 @@ SELECT
     SUM(n.status IS 'sent')                                     AS alerts_sent,
     SUM(n.status IS 'failed')                                   AS alerts_failed,
     SUM(n.status IS 'pending')                                  AS alerts_pending,
+    SUM(n.status IS 'suppressed')                               AS alerts_suppressed,
     SUM(t.is_bootstrap)                                         AS bootstrap_messages
 FROM text_messages AS t
 LEFT JOIN latest_ai  AS a ON a.chat_id = t.chat_id AND a.message_id = t.message_id

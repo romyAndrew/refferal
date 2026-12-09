@@ -20,6 +20,7 @@ from ..config import DEFAULT_LLM_MAX_API_REQUESTS_PER_DAY, resolve_environment
 from .dashboard import render_html, write_html
 from .metrics import DEFAULT_UTC_OFFSET_HOURS, collect, source_is_demo
 from .quality import LabelsError
+from ..selftest_chats import SelfTestChats
 from .snapshot import SnapshotError, open_snapshot
 
 
@@ -34,7 +35,8 @@ def _api_limit_from_env(env=None) -> int:
 
 
 def build(db_path, out_path, *, labels=None, utc_offset_hours=DEFAULT_UTC_OFFSET_HOURS,
-          show_chat_titles=False, api_daily_limit=None, title=None, temp_dir=None) -> dict:
+          show_chat_titles=False, api_daily_limit=None, title=None, temp_dir=None,
+          test_chats=None) -> dict:
     """Build the dashboard; returns the collected data (for tests and scripts)."""
     db_path = Path(db_path).expanduser()
     demo = db_path.is_file() and source_is_demo(db_path)
@@ -46,6 +48,7 @@ def build(db_path, out_path, *, labels=None, utc_offset_hours=DEFAULT_UTC_OFFSET
             labels_path=labels,
             api_daily_limit=api_daily_limit or _api_limit_from_env(),
             demo=demo,
+            test_chats=test_chats,
         )
     page = render_html(data, title=title) if title else render_html(data)
     write_html(Path(out_path).expanduser(), page)
@@ -83,6 +86,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             db_path, args.out, labels=args.labels, utc_offset_hours=args.utc_offset,
             show_chat_titles=args.show_chat_titles,
             api_daily_limit=args.api_limit or _api_limit_from_env(env), title=args.title,
+            test_chats=SelfTestChats.from_env(env),
         )
     except (SnapshotError, LabelsError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

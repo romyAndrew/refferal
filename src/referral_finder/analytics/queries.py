@@ -34,8 +34,16 @@ def _statements(script: str) -> List[str]:
     return [part.strip() for part in "\n".join(lines).split(";") if part.strip()]
 
 
-def prepare(conn: sqlite3.Connection, offset_seconds: int) -> None:
-    """Create the per-message TEMP tables used by every report query."""
+def prepare(conn: sqlite3.Connection, offset_seconds: int, excluded_chat_ids=()) -> None:
+    """Create the per-message TEMP tables used by every report query.
+
+    ``excluded_chat_ids`` (the owner's test chats) are left out of all reports.
+    """
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS excluded_chats (chat_id INTEGER PRIMARY KEY)")
+    conn.executemany(
+        "INSERT OR IGNORE INTO excluded_chats (chat_id) VALUES (?)",
+        [(int(chat_id),) for chat_id in excluded_chat_ids],
+    )
     for statement in _statements(load_sql("_prepare")):
         if ":offset" in statement:
             conn.execute(statement, {"offset": int(offset_seconds)})

@@ -21,8 +21,17 @@ CREATE TABLE IF NOT EXISTS messages (
     sender_kind         TEXT,
     chat_title          TEXT,
     chat_username       TEXT,
+    purged_at_utc       INTEGER,
+    text_purged         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, message_id)
 )
+"""
+
+# Rows not yet anonymised by the retention job, by message date (partial index:
+# it shrinks as old rows are purged, so each purge batch is an index range).
+_UNPURGED_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_messages_unpurged_date
+ON messages (date_utc) WHERE purged_at_utc IS NULL
 """
 
 # Columns added after the initial schema. Existing databases are migrated with
@@ -39,6 +48,10 @@ _MIGRATION_COLUMNS = (
     ("sender_kind", "TEXT"),
     ("chat_title", "TEXT"),
     ("chat_username", "TEXT"),
+    # Retention (see referral_finder.retention): when the row was anonymised
+    # and whether it had text before that.
+    ("purged_at_utc", "INTEGER"),
+    ("text_purged", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 # Classifier results live in their own table so the source message/text is never
