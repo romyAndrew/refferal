@@ -443,10 +443,12 @@
       note: num(T.prefilter_passed) + " из " + num(T.prefilter_checked) + " проверенных" });
     tile(k, { label: "Запросов к ИИ на один лид", value: T.leads ? NF1.format((apiUsed || T.sent_to_ai) / T.leads) : "—",
       note: apiUsed ? num(apiUsed) + " HTTP-запросов за период" : "по числу отправленных в ИИ сообщений" });
+    // 'suppressed' only exists for leads from the short time when repeat
+    // authors were merged (Dec 2026); they were never meant to be sent.
     var alertable = T.leads - T.alerts_suppressed;
     tile(k, { label: "Алертов доставлено", value: pct(alertable > 0 ? T.alerts_sent / alertable : null),
       note: num(T.alerts_sent) + " отправлено · " + num(T.alerts_failed) + " с ошибкой · " + num(T.alerts_pending) +
-        " в очереди · " + num(T.alerts_suppressed) + " повторов склеено" });
+        " в очереди" + (T.alerts_suppressed ? " · " + num(T.alerts_suppressed) + " не отправлено (старая склейка по автору)" : "") });
     tile(k, { label: "Задержка алерта (медиана)", value: duration(quantile(proc, 0.5)),
       note: "90% быстрее " + duration(quantile(proc, 0.9)) + " · от сообщения: " + duration(quantile(react, 0.5)) });
     tile(k, { label: "Уникальных авторов лидов", value: num(uniqueCount),
@@ -542,8 +544,12 @@
     // API usage
     var apiMap = byDay(D.api);
     var apiVals = days.map(function (d) { return apiMap[d] ? apiMap[d].used : 0; });
+    // The limit is shared with test-chat requests, so compare it with the raw total.
+    var apiTotals = days.map(function (d) {
+      var x = apiMap[d]; return x ? (x.used_total == null ? x.used : x.used_total) : 0;
+    });
     var limit = D.meta.api_daily_limit;
-    var apiPeak = Math.max.apply(null, apiVals.concat([0]));
+    var apiPeak = Math.max.apply(null, apiTotals.concat([0]));
     var showLimit = limit && apiPeak > limit * 0.3;
     timeSeries($("chart-api"), days, [{ name: "запросов к ИИ", values: apiVals, color: "--series-1", kind: "columns" }],
       { label: "Запросов к API в день", refLine: showLimit ? { value: limit, label: "дневной лимит " + num(limit) } : null });

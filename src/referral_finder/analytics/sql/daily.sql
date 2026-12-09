@@ -20,6 +20,7 @@ SELECT
     SUM(n.status IS 'sent')                                     AS alerts_sent,
     SUM(n.status IS 'failed')                                   AS alerts_failed,
     SUM(n.status IS 'pending')                                  AS alerts_pending,
+    -- legacy: repeat-author merging was removed; old rows keep this status
     SUM(n.status IS 'suppressed')                               AS alerts_suppressed,
     SUM(t.is_bootstrap)                                         AS bootstrap_messages
 FROM text_messages AS t

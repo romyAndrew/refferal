@@ -221,11 +221,7 @@ async def _start_ai_worker(
         try:
             alert_client = alert_client_from_config(config)
             if alert_client is not None:
-                notifier = AlertNotifier(
-                    store,
-                    alert_client,
-                    test_chats=SelfTestChats.parse(getattr(config, "test_chats", None)),
-                )
+                notifier = AlertNotifier(store, alert_client)
         except Exception as exc:  # noqa: BLE001 - alerts must not stop AI
             logger.warning(
                 "Alert notifier initialization failed (%s); continuing without alerts.",

@@ -125,7 +125,7 @@ def test_breakdowns(db, tmp_path):
     assert cats[("2026-11-10", "job_interest")] == 1
     agreement = {(r["rule_category"], r["ai_category"]): r["n"] for r in data["agreement"]}
     assert agreement == {("referral_request", "referral_request"): 1, ("uncertain", "job_interest"): 1}
-    assert data["api"] == [{"day": "2026-11-10", "used": 7}]
+    assert data["api"] == [{"day": "2026-11-10", "used": 7, "used_total": 7}]
 
 
 def test_alert_latency_and_authors(db, tmp_path):

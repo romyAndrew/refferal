@@ -45,6 +45,8 @@ if str(_EVAL_DIR) not in sys.path:
 from eval_common import positive_int as _positive_int  # noqa: E402
 
 from referral_finder.classifier import CATEGORIES
+from referral_finder.config import resolve_environment
+from referral_finder.selftest_chats import SelfTestChats
 
 
 ANNOTATION_FIELDS: Tuple[str, ...] = (
@@ -313,6 +315,7 @@ def export_sample(
     prompt_version: Optional[str] = None,
     limit: int = DEFAULT_LIMIT,
     seed: int = 0,
+    test_chats: Optional[SelfTestChats] = None,
 ) -> ExportSummary:
     if limit <= 0:
         raise ExportError("limit must be a positive integer")
@@ -345,6 +348,11 @@ def export_sample(
             selected_model,
             selected_version,
         )
+        # The owner's test chats (TEST_CHATS) are not real traffic.
+        if test_chats is None:
+            test_chats = SelfTestChats.parse(None)
+        excluded = set(test_chats.chat_ids_in(connection))
+        messages = [m for m in messages if m[0] not in excluded]
 
     if not messages:
         raise NoDataError(
@@ -468,6 +476,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prompt_version=args.prompt_version,
             limit=args.limit,
             seed=args.seed,
+            test_chats=SelfTestChats.from_env(resolve_environment()),
         )
     except NoDataError as exc:
         print(f"Successful analyses available: {exc.available}")
